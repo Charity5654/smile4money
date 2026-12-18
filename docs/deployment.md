@@ -69,6 +69,18 @@ The local build should produce identical hashes to the CI artifact.
 - **Stellar deployer account** funded with XLM (testnet XLM is free via Friendbot; mainnet requires real XLM)
 - **`git`** checkout of the repository at the commit to deploy
 
+## In-app feedback
+
+The frontend's **Send feedback** form submits reports to the backend, which creates
+a GitHub issue. Configure the backend with `FEEDBACK_GITHUB_TOKEN`, a server-side
+fine-grained token with **Issues: Read and write** permission for the feedback
+repository. Optionally set
+`FEEDBACK_GITHUB_REPOSITORY` (defaults to `Esbeevybz/smile4money`). Never expose the
+token through a frontend `VITE_` variable. The frontend uses
+`VITE_API_BASE_URL` to reach the backend; set it to the deployed backend URL when
+the frontend and backend are hosted separately. Reports become public GitHub
+issues, so the form warns users not to include sensitive information.
+
 ## Testnet Deployment
 
 ### 1. Create and fund a deployer identity
