@@ -6,6 +6,37 @@ import {
   getChessDotComLimiterSingleton,
   getAllLimiterStats,
 } from '../src/services/bottleneck-limiters.js';
+import express from 'express';
+import request from 'supertest';
+import { RateLimitStore, createRateLimitMiddleware } from '../src/middleware/rate-limit.js';
+
+describe('API request rate limiting', () => {
+  it('allows requests within the configured limit', async () => {
+    const app = express();
+    const store = new RateLimitStore(2, 60_000, 2);
+    app.use(createRateLimitMiddleware(store));
+    app.get('/', (_req, res) => res.status(200).json({ ok: true }));
+
+    expect((await request(app).get('/')).status).toBe(200);
+    expect((await request(app).get('/')).status).toBe(200);
+    store.destroy();
+  });
+
+  it('returns 429 and retry metadata after the limit is exceeded', async () => {
+    const app = express();
+    const store = new RateLimitStore(1, 60_000, 1);
+    app.use(createRateLimitMiddleware(store));
+    app.get('/', (_req, res) => res.status(200).json({ ok: true }));
+
+    expect((await request(app).get('/')).status).toBe(200);
+    const limited = await request(app).get('/');
+    expect(limited.status).toBe(429);
+    expect(limited.headers['retry-after']).toBe('60');
+    expect(limited.headers['x-ratelimit-limit']).toBe('1');
+    expect(limited.body.error).toBe('rate_limit_exceeded');
+    store.destroy();
+  });
+});
 
 describe('Bottleneck Rate Limiting', () => {
   beforeEach(() => {

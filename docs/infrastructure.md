@@ -198,6 +198,34 @@ No monitoring or alerting is currently configured. This is acceptable for testne
 
 ---
 
+## 8.1 API DDoS Protection
+
+The backend is not an edge DDoS mitigation service. Every internet-facing
+deployment must place Cloudflare or AWS Shield/AWS WAF in front of the origin
+and must configure:
+
+- DDoS protection and an origin allowlist or Cloudflare Tunnel.
+- A web application firewall that blocks malformed requests and known bad
+  bot patterns.
+- Managed rate rules at the edge for `POST /api/*` and especially
+  `/api/validate-game`.
+- TLS, DNS, and origin certificates managed outside the application host.
+- `TRUST_PROXY` set only to the actual proxy hop configuration. Do not set
+  `TRUST_PROXY=true` when the origin is reachable directly.
+
+As a defense in depth, the backend also applies a configurable global
+per-client rate limit and limits JSON request bodies. Configure it with
+`API_RATE_LIMIT_CAPACITY`, `API_RATE_LIMIT_PERIOD_MS`,
+`API_RATE_LIMIT_REFILL`, and `API_JSON_BODY_LIMIT`. These application limits
+do not prevent volumetric network attacks; they only reduce excess traffic
+that reaches application processes.
+
+After deployment, verify protection by reviewing Cloudflare or AWS WAF metrics
+and confirming that the origin rejects direct access when the edge proxy
+requires an allowlist.
+
+---
+
 ## 9. Local Development Setup
 
 ```bash

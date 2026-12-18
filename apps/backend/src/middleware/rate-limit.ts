@@ -106,6 +106,14 @@ export class RateLimitStore {
   destroy(): void {
     clearInterval(this.cleanupInterval);
   }
+
+  getCapacity(): number {
+    return this.capacity;
+  }
+
+  getRefillIntervalMs(): number {
+    return this.refillIntervalMs;
+  }
 }
 
 /**
@@ -135,10 +143,11 @@ export function createRateLimitMiddleware(
 
     // Set rate limit headers for all responses
     const remainingTokens = store.getRemainingTokens(clientId);
-    res.setHeader('X-RateLimit-Limit', '100'); // capacity
+    res.setHeader('X-RateLimit-Limit', String(store.getCapacity()));
     res.setHeader('X-RateLimit-Remaining', String(Math.max(0, remainingTokens)));
 
     if (!allowed) {
+      res.setHeader('Retry-After', String(Math.max(1, Math.ceil(store.getRefillIntervalMs() / 1000))));
       return res.status(statusCode).json({
         error: 'rate_limit_exceeded',
         message,
@@ -151,13 +160,10 @@ export function createRateLimitMiddleware(
 
 /**
  * Extract the client's IP address from the request.
- * Considers X-Forwarded-For header for proxied requests.
+ * Uses Express forwarding only when trust proxy is explicitly configured.
  */
 function getClientIp(req: Request): string {
-  const forwarded = req.header('X-Forwarded-For');
-  if (forwarded) {
-    // X-Forwarded-For can be a comma-separated list; take the first IP
-    return forwarded.split(',')[0].trim();
-  }
-  return req.socket.remoteAddress || 'unknown';
+  // Express only derives req.ip from forwarding headers when trust proxy is
+  // explicitly configured by the deployment.
+  return req.ip || req.socket.remoteAddress || 'unknown';
 }

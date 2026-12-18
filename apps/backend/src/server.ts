@@ -1,7 +1,7 @@
 import dotenv from 'dotenv';
 dotenv.config();
 
-import { app } from './app.js';
+import { app, apiRateLimitStore } from './app.js';
 import { initializeQueue, closeQueue, startRetryWorker, listDlqEntries, writeToDlq } from './queue.js';
 import { PollingJobStore, PollingWorker } from './services/polling.js';
 import ChessPlatformPoller from './services/game-poller.js';
@@ -93,6 +93,7 @@ async function main() {
       logger.info('Shutting down gracefully...');
       stopPollingWorker();
       stopRetryWorker();
+      apiRateLimitStore.destroy();
       await closeQueue();
       server.close(() => {
         logger.info('Server closed');
