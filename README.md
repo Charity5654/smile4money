@@ -121,6 +121,20 @@ CONTRACT_ORACLE=<your-contract-id>
 LICHESS_API_TOKEN=<your-lichess-api-token>
 CHESSDOTCOM_API_KEY=<your-chessdotcom-api-key>
 
+# Game polling (backend). POLLING_INTERVAL_MS defaults to 30000 (30s) when
+# unset; a non-numeric, zero, or negative value fails startup with a clear
+# error instead of silently mis-polling. See docs/oracle.md for the full
+# polling/backoff/DLQ configuration reference.
+POLLING_INTERVAL_MS=30000
+
+# Oracle dead-letter queue (backend). QUEUE_STORE defaults to a durable
+# SQLite store; QUEUE_STORE=memory is dev-only and is auto-corrected to
+# SQLite when NODE_ENV=production. DLQ_TTL_DAYS controls how long entries
+# are kept before a background task evicts them (default 7 days).
+# See docs/oracle.md#queue-store-persistence.
+QUEUE_STORE=auto
+DLQ_TTL_DAYS=7
+
 # Frontend configuration
 VITE_STELLAR_NETWORK=testnet
 VITE_STELLAR_RPC_URL=https://soroban-testnet.stellar.org
@@ -172,7 +186,34 @@ stellar keys generate deployer --network testnet
 **Initialization**
 
 ```
-initialize(oracle: Address, admin: Address, token: Address)
+initialize(
+    oracle: Address,
+    admin: Address,
+    token: Address,
+    safe_address: Address,
+    dispute_window_ledgers: Option<u32>,
+    timeout_ledgers: Option<u32>
+)
+```
+
+- `oracle` — Address authorized to submit match results.
+- `admin` — Address with administrative privileges (pause/unpause, update oracle, emergency drain).
+- `token` — The SEP-41 token used for stakes (e.g. XLM or USDC).
+- `safe_address` — **Required.** The immutable destination address for `emergency_drain`. Funds are always drained to this address and it cannot be changed after initialization.
+- `dispute_window_ledgers` — Optional dispute window length in ledgers. Uses the contract default if `None`.
+- `timeout_ledgers` — Optional match timeout length in ledgers. Uses the contract default if `None`.
+
+Example:
+
+```rust
+client.initialize(
+    &oracle,
+    &admin,
+    &token,
+    &safe_address,
+    &None,
+    &None,
+);
 ```
 
 **Match Management**

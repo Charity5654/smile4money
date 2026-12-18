@@ -1,6 +1,6 @@
-import { ClaimBurn } from './components/claim-burn';
-import { NetworkBadge } from './components/NetworkBadge';
-import { History } from './pages/History';
+import { ThemeProvider } from './providers/ThemeProvider';
+import { WalletProvider } from './providers/WalletProvider';
+import { ToastProvider } from './components/Toast';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { FeedbackForm } from './components/FeedbackForm';
 import { useStellarWallet } from './hooks/useStellarWallet';
@@ -18,6 +18,11 @@ const History = lazy(() =>
   import('./pages/History').then((m) => ({ default: m.History })),
 );
 
+/**
+ * App is only responsible for composing the global providers and the router.
+ * Theme state lives in ThemeProvider, wallet state in WalletProvider, and
+ * routes are declared in AppRouter.
+ */
 export function App() {
   const [showFeedback, setShowFeedback] = useState(false);
   const { status, address, balance, network, connect, disconnect, refreshBalance } =

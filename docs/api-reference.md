@@ -2,6 +2,12 @@
 
 Complete reference for all smart contract functions, types, and errors.
 
+> The backend HTTP API (`/health`, `/status`, `/api/...`) is specified separately in [`apps/backend/openapi.json`](../apps/backend/openapi.json), under the versioning rules in [api-compatibility.md](api-compatibility.md).
+
+`GET /health` is a readiness check: it returns `200` with `ready: true` only
+when the match database and Stellar RPC are reachable. Otherwise it returns
+`503` and reports each dependency's status and any probe error.
+
 ## Escrow Contract
 
 ### Initialization
@@ -35,6 +41,79 @@ pub fn initialize(env: Env, oracle: Address, admin: Address, token: Address) -> 
 ---
 
 ### Admin Functions
+
+#### `add_token`
+
+Allowlist a SEP-41 token so matches may be created in it.
+
+**Signature:**
+```rust
+pub fn add_token(env: Env, token: Address, caller: Address) -> Result<(), Error>
+```
+
+**Behavior:**
+- Probes the token (calls `decimals`) so a typo or non-token address is
+  rejected here rather than at a player's deposit
+- Sets the allowlist flag for `token`
+- Extends TTL to `MATCH_TTL_LEDGERS`
+- Emits `("admin", "token_add")` with `(token, admin)`
+
+**Authorization:** Requires admin signature
+
+**Errors:**
+- `Error::Unauthorized`: Caller is not the admin
+- `Error::TokenAlreadyListed`: The token is already allowlisted
+
+**Note:** Allowlisting a token is *not* a statement that it is safe or liquid â€”
+only that the admin accepts it as a stake currency. The allowlist exists to
+stop an arbitrary caller from pointing the escrow at a contract of their
+choosing; the judgement about which currencies to list stays with the admin,
+and every change is recorded on-chain.
+
+---
+
+#### `remove_token`
+
+Delist a token so no new matches may be created in it.
+
+**Signature:**
+```rust
+pub fn remove_token(env: Env, token: Address, caller: Address) -> Result<(), Error>
+```
+
+**Behavior:**
+- Clears the allowlist flag for `token`
+- Emits `("admin", "token_del")` with `(token, admin)`
+
+**In-flight matches are unaffected.** Removal stops *new* matches; it does not
+touch matches that already exist. Their escrows remain in that token and still
+settle and pay out there, because a player who funded a match must be able to
+finish it. This is how an admin delists a currency that turned out to be broken
+without stranding funds.
+
+**Authorization:** Requires admin signature
+
+**Errors:**
+- `Error::Unauthorized`: Caller is not the admin
+- `Error::TokenNotListed`: The token was not allowlisted
+- `Error::CannotRemoveDefault`: The token is the contract's default
+
+---
+
+#### `is_token_allowlisted`
+
+Read-only check of whether a token is currently accepted.
+
+**Signature:**
+```rust
+pub fn is_token_allowlisted(env: Env, token: Address) -> bool
+```
+
+Allows a frontend to grey out a currency selector without attempting a doomed
+`create_match`. The default token is always allowlisted, so this never returns
+`false` for it.
+
+---
 
 #### `pause`
 
@@ -120,7 +199,7 @@ pub fn create_match(
     player1: Address,
     player2: Address,
     stake_amount: i128,
-    token: Address,
+    token: Option<Address>,
     game_id: String,
     platform: Platform,
 ) -> Result<u64, Error>
@@ -130,7 +209,9 @@ pub fn create_match(
 - `player1`: Address of the match creator (must sign the transaction)
 - `player2`: Address of the opponent
 - `stake_amount`: Amount each player must deposit (in the token's smallest unit)
-- `token`: Address of the SEP-41 token contract used for this match
+- `token`: SEP-41 token for this match. `None` uses the contract's default token.
+  A non-`None` value must be on the admin-managed allowlist â€” see
+  [Token Allowlist](#token-allowlist).
 - `game_id`: Unique identifier from the chess platform (max 64 bytes)
 - `platform`: Chess platform enum (`Lichess` or `ChessDotCom`)
 
@@ -142,7 +223,9 @@ pub fn create_match(
 - Validates `player1 != player2`
 - Validates `game_id` length is between 1 and 64 bytes
 - Rejects duplicate `game_id` values
-- Creates match in `Pending` state
+- Resolves `token`: the explicit argument if given, otherwise the default
+- Rejects a token that is not on the allowlist
+- Creates match in `Pending` state, recording the resolved token
 - Increments match counter with overflow check
 - Extends TTL to `MATCH_TTL_LEDGERS` (~30 days)
 - Emits `("match", "created")` event
@@ -151,24 +234,42 @@ pub fn create_match(
 
 **Errors:**
 - `Error::ContractPaused`: Contract is paused
-- `Error::InvalidAmount`: `stake_amount ≤ 0`
+- `Error::InvalidAmount`: `stake_amount â‰¤ 0`
 - `Error::InvalidPlayers`: `player1 == player2`
 - `Error::InvalidGameId`: `game_id` is empty or exceeds 64 bytes
 - `Error::DuplicateGameId`: `game_id` is already used in another match
+- `Error::TokenNotAllowlisted`: the token is not on the allowlist
 - `Error::AlreadyExists`: Match ID collision (internal counter error)
 - `Error::Overflow`: Match counter would exceed `u64::MAX`
 
 **Example:**
 ```rust
+// Use the contract's default token
 let match_id = escrow.create_match(
     &player1_addr,
     &player2_addr,
     &1_000_0000, // 100 XLM (7 decimals)
-    &xlm_token_addr,
+    &None,
     &String::from_str(&env, "lichess_abc123"),
     &Platform::Lichess,
 );
+
+// Or name an allowlisted token explicitly (e.g. USDC)
+let usdc_match = escrow.create_match(
+    &player1_addr,
+    &player2_addr,
+    &100_000000, // 100 USDC (6 decimals)
+    &Some(usdc_token_addr),
+    &String::from_str(&env, "lichess_def456"),
+    &Platform::Lichess,
+);
 ```
+
+> **Breaking change:** `token` was previously a required `Address` that had to
+> equal the token from `initialize`. It is now an `Option<Address>`, and any
+> allowlisted token is accepted. Existing clients that pass the default token
+> must wrap it in `Some(...)`; the contract's own `create_match` name and
+> argument order are otherwise unchanged.
 
 ---
 
@@ -211,7 +312,7 @@ pub fn deposit(env: Env, match_id: u64, player: Address) -> Result<(), Error>
 // Player 1 deposits
 escrow.deposit(&match_id, &player1_addr);
 
-// Player 2 deposits — match transitions to Active
+// Player 2 deposits â€” match transitions to Active
 escrow.deposit(&match_id, &player2_addr);
 ```
 
@@ -275,7 +376,7 @@ pub fn submit_result(
 
 **Parameters:**
 - `match_id`: ID of the match to finalize
-- `game_id`: Chess platform game identifier — must match the `game_id` stored in the match record
+- `game_id`: Chess platform game identifier â€” must match the `game_id` stored in the match record
 - `winner`: Result enum (`Player1`, `Player2`, or `Draw`)
 - `caller`: Address submitting the result (must be the registered oracle)
 
@@ -285,8 +386,8 @@ pub fn submit_result(
 - Validates match is in `Active` state
 - Validates both players have deposited
 - Executes payout based on `winner`:
-  - `Player1`: Transfers `stake_amount × 2` to `player1`
-  - `Player2`: Transfers `stake_amount × 2` to `player2`
+  - `Player1`: Transfers `stake_amount Ã— 2` to `player1`
+  - `Player2`: Transfers `stake_amount Ã— 2` to `player2`
   - `Draw`: Returns `stake_amount` to each player
 - Transitions to `Completed` state
 - Extends TTL to `MATCH_TTL_LEDGERS`
@@ -314,6 +415,34 @@ escrow.submit_result(
 ```
 
 ---
+
+### Fees and Payouts
+
+What a player pays and receives for one match (#112). The frontend shows this breakdown before every wallet approval; the calculation is `apps/frontend/src/utils/payout.ts`.
+
+| Item | Amount | Notes |
+|------|--------|-------|
+| Stake | `stake_amount`, the same for both players | Transferred into escrow by `deposit` |
+| Platform fee | **0** | The escrow contract takes no cut. `PLATFORM_FEE_BPS = 0` in `payout.ts` records this. |
+| Win | Gross `2 × stake_amount`, net `+stake_amount` | Paid by `finalize_result` after the dispute window |
+| Draw | Gross `stake_amount` to each player, net `0` | Both stakes refunded by `finalize_result` |
+| Loss | Gross `0`, net `−stake_amount` | |
+| Cancel / timeout | Each player's own stake back | `cancel_match`, `claim_timeout` |
+| Network fee | **Estimate only** | See below |
+
+**Network fee.** Each transaction the player signs (`create_match`, a token approval when needed, `deposit`) pays a Stellar fee in XLM from the signer's balance. It is never taken out of the stake or the payout.
+
+The fee is the inclusion fee (at least 100 stroops) plus a Soroban resource fee. The resource fee is only known once the wallet simulates the transaction, and it depends on network prices at that moment.
+
+The UI shows an upper estimate per step:
+
+```
+100 stroops + VITE_ESTIMATED_RESOURCE_FEE_STROOPS (default 500,000 stroops = 0.05 XLM)
+```
+
+The UI labels it as an estimate and tells the player that the wallet shows the exact fee before approval. Never present it as exact. Set `VITE_ESTIMATED_RESOURCE_FEE_STROOPS` per deployment if observed fees differ.
+
+If the contract ever takes a platform fee, update `PLATFORM_FEE_BPS` and this table in the same change as the contract.
 
 ### Query Functions
 
@@ -383,12 +512,12 @@ pub fn get_escrow_balance(env: Env, match_id: u64) -> Result<i128, Error>
 - `match_id`: ID of the match to check
 
 **Returns:**
-- `i128`: Total escrowed amount (`0`, `stake_amount`, or `2 × stake_amount`)
+- `i128`: Total escrowed amount (`0`, `stake_amount`, or `2 Ã— stake_amount`)
 
 **Behavior:**
 - Returns `0` if match is `Completed` or `Cancelled`
 - Returns `stake_amount` if exactly one player has deposited
-- Returns `2 × stake_amount` if both players have deposited
+- Returns `2 Ã— stake_amount` if both players have deposited
 
 **Errors:**
 - `Error::MatchNotFound`: Invalid `match_id`
@@ -447,6 +576,55 @@ loop {
 - Requesting a `limit` greater than 100 does not error; it is silently capped at 100
 - To detect the last page: if the returned vector has fewer entries than requested, you have reached the end
 - All match IDs are returned sequentially (0, 1, 2, ...) regardless of state
+
+---
+
+#### `list_matches_after`
+
+Retrieve a paginated list of match IDs using **cursor-based** (keyset) pagination, a more robust alternative to `list_matches`.
+
+**Signature:**
+```rust
+pub fn list_matches_after(env: Env, after_match_id: u64, limit: u32) -> Vec<u64>
+```
+
+**Parameters:**
+- `after_match_id`: Return IDs strictly greater than this value. Use `u64::MAX` to start from the beginning.
+- `limit`: Maximum number of match IDs to return (capped at 100)
+
+**Returns:**
+- `Vec<u64>`: Vector of match IDs greater than `after_match_id`, up to `limit` entries
+
+**Behavior:**
+- Returns IDs in the range `(after_match_id, after_match_id + limit]` (capped at 100 iterations)
+- **Unambiguous end-of-data**: an empty result always means there are no further matches. Unlike offset-based `list_matches`, a sparse ID space cannot produce a false "gap"
+- Cursor reuse is safe: the same cursor remains valid even if the contract state changes between calls
+- If fewer matches exist after the cursor, only the available IDs are returned
+
+**Pagination Example:**
+```rust
+let mut cursor = u64::MAX; // start before all IDs
+loop {
+    let matches = escrow.list_matches_after(&cursor, &100);
+    if matches.is_empty() {
+        break; // Reached the end of data
+    }
+
+    // Process matches...
+    for match_id in &matches {
+        let match_data = escrow.get_match(match_id);
+        println!("Match {}: {:?}", match_id, match_data.state);
+    }
+
+    // Advance the cursor using the last returned ID
+    cursor = matches.get(matches.len() - 1);
+}
+```
+
+**Notes:**
+- Prefer this function over `list_matches` when iterating matches in sparse ID spaces (e.g. many cancelled matches), since it never misses entries
+- Requesting a `limit` greater than 100 does not error; it is silently capped at 100
+- To detect the last page: an empty vector indicates the end of data
 
 ---
 
@@ -723,8 +901,8 @@ Match outcome for the escrow contract's `submit_result`.
 
 ```rust
 pub enum Winner {
-    Player1, // Player1 receives stake_amount × 2
-    Player2, // Player2 receives stake_amount × 2
+    Player1, // Player1 receives stake_amount Ã— 2
+    Player2, // Player2 receives stake_amount Ã— 2
     Draw,    // Each player receives their original stake_amount
 }
 ```
@@ -773,14 +951,25 @@ pub enum Error {
     AlreadyInitialized = 7,  // Contract already initialized (unused; initialize panics instead)
     Overflow           = 8,  // Match counter would exceed u64::MAX
     ContractPaused     = 9,  // Contract is paused; mutating operations are blocked
-    InvalidAmount      = 10, // stake_amount ≤ 0
+    InvalidAmount      = 10, // stake_amount â‰¤ 0
     InvalidGameId      = 11, // game_id is empty or exceeds 64 bytes
     InvalidPlayers     = 12, // player1 == player2 in create_match
     GameIdMismatch     = 13, // Oracle submitted result for the wrong game_id
     DuplicateGameId    = 14, // game_id is already linked to another match
     TransferFailed     = 15, // Token transfer failed
-    MatchCancelled     = 16, // Deposit rejected — match has been cancelled
+    MatchCancelled     = 16, // Deposit rejected â€” match has been cancelled
     MatchCompleted     = 17, // Deposit rejected — match has already completed
+    InvalidToken      = 22, // Token does not match the configured default (legacy; see E028)
+    InvalidAdmin      = 23, // New admin address is invalid
+    StakeTooLow       = 24, // stake_amount below MIN_STAKE
+    StakeTooHigh      = 25, // stake_amount above MAX_STAKE
+    InsufficientReserve = 26, // Balance too low to cover payout + minimum reserve
+    InvalidAddress    = 27, // A player address is the zero/burn address
+    TokenNotAllowlisted = 28, // Token is not on the admin-managed allowlist
+    TokenAlreadyListed  = 29, // add_token called for an already-allowlisted token
+    TokenNotListed      = 30, // remove_token called for a token that is not allowlisted
+    CannotRemoveDefault = 31, // remove_token called for the contract default token
+}
 }
 ```
 
@@ -793,6 +982,8 @@ pub enum Error {
     ResultNotFound     = 3, // No result submitted for this match_id
     AlreadyInitialized = 4, // Contract already initialized
     InvalidGameId      = 5, // game_id is empty or exceeds 64 bytes
+    TransferFailed     = 6, // Token transfer failed
+    InvalidAmount      = 7, // withdraw amount must be > 0
 }
 ```
 
@@ -883,18 +1074,46 @@ Emitted when admin rights are transferred via `transfer_admin`.
 
 ## Constants
 
-### Escrow Contract
+Every ledger duration and identifier limit is defined **once** in
+`contracts/smile4money-common/src/constants.rs` and re-exported by each contract's own
+`constants` module, so the escrow and oracle contracts can never drift apart. The
+TypeScript mirror of the same values is `apps/frontend/src/constants.ts`.
+
+Each constant carries a doc comment citing its source (Stellar documentation, or the
+ADR that decided the policy).
+
+### Shared (escrow + oracle)
+
+`contracts/escrow/src/constants.rs`, `contracts/oracle/src/constants.rs`
 
 ```rust
-const MATCH_TTL_LEDGERS: u32 = 518_400; // ~30 days at 5 s/ledger
-const MAX_GAME_ID_LEN: u32   = 64;      // Maximum game_id byte length
+pub const SECONDS_PER_LEDGER: u32   = 5;         // ~5 s/ledger (Stellar network target)
+pub const LEDGERS_PER_DAY: u32      = 17_280;    // 86_400 / 5
+pub const LEDGERS_PER_WEEK: u32     = 120_960;   // 604_800 / 5
+pub const MATCH_TTL_LEDGERS: u32    = 518_400;   // ~30 days
+pub const DISPUTE_WINDOW_LEDGERS: u32 = LEDGERS_PER_DAY; // ~24 hours (ADR-001)
+pub const TIMEOUT_LEDGERS: u32      = LEDGERS_PER_WEEK;  // ~7 days (ADR-001)
+pub const MAX_GAME_ID_LEN: u32      = 64;        // Maximum game_id byte length
 ```
 
-### Oracle Contract
+### Escrow only
+
+`contracts/escrow/src/constants.rs`
 
 ```rust
-const MATCH_TTL_LEDGERS: u32 = 518_400; // ~30 days at 5 s/ledger
-const MAX_GAME_ID_LEN: u32   = 64;      // Maximum game_id byte length
+pub const MIN_STAKE: i128               = 1;
+pub const MAX_STAKE: i128               = 10_000_000_000_000;
+pub const INSTANCE_LIFETIME_THRESHOLD: u32 = MATCH_TTL_LEDGERS;
+pub const INSTANCE_BUMP_AMOUNT: u32       = MATCH_TTL_LEDGERS;
+pub const ESCROW_RESERVE_BUFFER_STROOPS: i128 = 15_000_000; // 1.5 XLM
+```
+
+### Oracle only
+
+`contracts/oracle/src/constants.rs`
+
+```rust
+pub const MAX_LIST_LIMIT: u32 = 100;
 ```
 
 ---
@@ -1296,7 +1515,7 @@ let match_id = escrow.create_match(...);
 // Player1 deposits
 escrow.deposit(&match_id, &player1);
 
-// Player2 decides not to play — cancels and player1 is refunded
+// Player2 decides not to play â€” cancels and player1 is refunded
 escrow.cancel_match(&match_id, &player2);
 ```
 
@@ -1328,3 +1547,199 @@ oracle.transfer_admin(&new_oracle_service_addr);
 // New admin can submit results immediately
 oracle.submit_result(&match_id, &game_id, &MatchResult::Draw);
 ```
+
+## Backend REST API
+
+The off-chain backend (`apps/backend`) exposes `POST /api/matches`, `POST /api/oracle/submit-result`, `POST /api/oracle/validate-result`, `POST /api/validate-game`, and `GET /health`. This section documents its error response contract; see `docs/oracle.md` for the off-chain oracle's design.
+
+### Result submission pre-validation
+
+`POST /api/oracle/validate-result` accepts the same `matchId`, `gameId`,
+`platform`, and optional Chess.com `username` fields as
+`POST /api/oracle/submit-result`. It validates the field formats, confirms the
+game is recorded for the supplied match and platform, then runs the existing
+provider-result and player-identity checks. Authenticated callers need the
+`submit_results` permission.
+
+The endpoint returns `valid: true` and the provider result only when all checks
+pass. Failures include an `errors` array with the affected field and details.
+Every response includes `gasConsumed: false`: this endpoint only reads the
+backend match/evidence stores and provider APIs; it does not build, sign, or
+submit a Stellar transaction. Validation calls may still be recorded in the
+backend evidence store.
+
+```http
+POST /api/oracle/validate-result
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{
+  "matchId": 0,
+  "gameId": "lichess-game-id",
+  "platform": "lichess"
+}
+```
+
+```json
+{
+  "valid": true,
+  "gasConsumed": false,
+  "matchId": 0,
+  "gameId": "lichess-game-id",
+  "result": "Player1Wins",
+  "provider": "lichess",
+  "whitePlayer": "alice",
+  "blackPlayer": "bob",
+  "status": "finished"
+}
+```
+
+### Error Response Schema
+
+Errors from API endpoints use the following envelope:
+
+```json
+{
+  "error": {
+    "code": "VALIDATION_ERROR",
+    "message": "gameId is required",
+    "suggestion": "Include a non-empty \"gameId\" string in the request body and retry.",
+    "docsUrl": "https://docs.smile4money.example/api-reference#error-validation-error"
+    "requestId": "8b7c7638f9ea9b31",
+    "correlationId": "4bf92f3577b34da6a3ce929d0e0e4736",
+    "timestamp": "2026-11-20T22:00:00.000Z"
+  }
+}
+```
+
+- `error.code` — a stable, machine-readable string. API consumers should branch on this, not on `error.message` (which is meant for humans and may be reworded).
+- `error.message` — a human-readable description of what went wrong. Unhandled
+  exceptions are mapped to safe, status-specific messages rather than exposing
+  the exception text; request validation responses may identify the invalid
+  field. Messages are currently returned in English; clients that need another
+  locale can translate using the stable `error.code`.
+- `error.details` — optional context for a client error. Internal details are
+  not returned for server errors (HTTP 5xx); use the request and correlation
+  IDs when contacting support.
+- `error.suggestion` — an actionable next step that tells the caller how to recover from this specific error. It is always present, always relevant to `error.code`, and is written as an instruction the caller can act on directly (e.g. "re-authenticate and retry", "wait and retry after the `Retry-After` header"). Clients may display it verbatim to end users.
+- `error.docsUrl` — an absolute link to the documentation anchor for this error code (see the table below). Always present, so a client can render a "Learn more" link without hardcoding URLs.
+- `error.requestId` — the request span ID, which can be shared with support.
+- `error.correlationId` — the trace ID included in related structured logs.
+- `error.timestamp` — the UTC time when the error response was created.
+- `X-Request-ID` identifies the server span. `X-Correlation-ID` and `X-Trace-ID` expose the trace ID; `traceparent` carries the W3C trace context. A valid incoming `X-Trace-ID` is continued when `traceparent` is absent or invalid; otherwise the backend generates a trace ID. The backend sends trace headers to downstream HTTP services and writes the ID as `trace_id` in structured logs for querying.
+
+`code`, `message`, `suggestion`, and `docsUrl` are always present. Some error responses include additional fields inside `error` (e.g. `error.hint`) for extra machine-readable context.
+
+### Recovery Suggestions
+
+Each error code carries a fixed, actionable recovery suggestion and a documentation link. The table below is the source of truth for what clients can expect; the backend builds these from the same definitions that produce `errorEnvelope`.
+
+| Code | Suggestion | Docs anchor |
+|---|---|---|
+| `VALIDATION_ERROR` | Correct the offending field(s) named in `error.message` and resend the request. | `#error-validation-error` |
+| `UNAUTHORIZED` | Obtain a fresh token (re-authenticate) and retry with a valid `Authorization: Bearer <token>` header. | `#error-unauthorized` |
+| `NOT_FOUND` | Verify the match ID or game ID is correct and that the resource exists on the platform, then retry. | `#error-not-found` |
+| `CONFLICT` | Fetch the existing resource (e.g. the match for this `gameId`) instead of creating a duplicate. | `#error-conflict` |
+| `RATE_LIMITED` | Wait for the period indicated by the `Retry-After` response header, then retry the request. | `#error-rate-limited` |
+| `INTERNAL_ERROR` | Retry the request after a short backoff; if it keeps failing, contact support with the request timestamp. | `#error-internal-error` |
+
+`/api/validate-game` also retains its `valid`/`platform`/`gameId`/`message` fields at the top level for backward compatibility. A failed `/health` response uses the same error envelope; health status and dependency diagnostics are included in `error.details`.
+
+Successful game-validation responses include `stale: false` when freshly verified or `stale: true` when a recent cached result is being served during a provider outage. Stale responses include `cacheAgeMs`. The maximum accepted cache age is configured with `PROVIDER_CACHE_STALE_TOLERANCE_MS` (default 300000 ms); the service retries the provider asynchronously after returning stale data. This cache applies only to game validation, not Oracle settlement evidence.
+
+### Error Codes
+
+| Code | HTTP Status | Meaning |
+|---|---|---|
+| `VALIDATION_ERROR` | 400, 422 | The request body or its fields are missing, malformed, or fail a business rule. |
+| `UNAUTHORIZED` | 401 | The `Authorization` header is missing, malformed, or the JWT is invalid/expired. |
+| `FORBIDDEN` | 403 | The caller is authenticated but is not allowed to perform the action. |
+| `NOT_FOUND` | 404 | The referenced resource (a match, a game on the upstream chess platform) does not exist. |
+| `CONFLICT` | 409 | The request conflicts with existing state (e.g. a duplicate `gameId`). |
+| `RATE_LIMITED` | 429 | The caller has exceeded the endpoint's rate limit. |
+| `SERVICE_UNAVAILABLE` | 503 | The service or a required dependency is temporarily unavailable. |
+| `UPSTREAM_TIMEOUT` | 504 | A required upstream service did not respond in time. |
+| `INTERNAL_ERROR` | 500 | An unexpected server-side failure. |
+
+This mapping lives in `apps/backend/src/errors/errorResponse.ts` (`ErrorCode`, `errorEnvelope`, `statusToErrorCode`) — that module is the source of truth if this table and the code ever disagree.
+
+### Recovering from errors
+
+| Error code | Suggested recovery |
+|---|---|
+| `VALIDATION_ERROR` | Correct missing or invalid fields, then submit the request again. |
+| `UNAUTHORIZED` | Provide a valid, unexpired bearer token with the required permissions. |
+| `FORBIDDEN` | Ask an administrator to grant the permissions required for the operation. |
+| `NOT_FOUND` | Verify the resource identifier and confirm the resource exists. |
+| `CONFLICT` | Refresh the resource state and retry without duplicating existing data. |
+| `RATE_LIMITED` | Wait before retrying and use exponential backoff. |
+| `INTERNAL_ERROR` | Retry once. If it persists, contact support with the request time; internal details are intentionally not returned. |
+
+### Error log severity
+
+Backend logs are JSON records with a normalized `severity` field (`info`,
+`warning`, `error`, or `critical`) in addition to the logger `level`. Error
+records include the error type and stack frames but omit the exception message
+and unapproved context fields to avoid recording secrets or personal data.
+Email addresses, phone numbers, bearer credentials, Stellar keys, and
+credential-like URL parameters in stack frames are redacted before output.
+Set `LOG_LEVEL` to `info`, `warning` (or `warn`), `error`, or `critical` to
+filter records. Configure log-aggregator alerts on `severity=critical` for
+immediate operator attention and `severity=error` for application failures.
+
+### Example
+
+```bash
+curl -s -X POST http://localhost:4000/api/matches \
+  -H "Authorization: Bearer <token>" \
+  -H "Content-Type: application/json" \
+  -d '{}'
+```
+
+```json
+{
+  "error": {
+    "code": "VALIDATION_ERROR",
+    "message": "player2 is required",
+    "suggestion": "Include a non-empty \"player2\" string in the request body and retry.",
+    "docsUrl": "https://docs.smile4money.example/api-reference#error-validation-error"
+  }
+}
+```
+
+Scrape metrics with:
+
+```bash
+curl -s http://localhost:4000/metrics
+```
+
+# Settlement evidence retention
+
+The backend stores a sanitized canonical record for every fetched game record
+evaluated by the oracle in the private `settlement_evidence` SQLite table. It contains the
+match and game identifiers, platform, normalized player names, normalized
+outcome/status, parser version, evaluation timestamp, and decision (verified,
+player identity mismatch, or identity hash mismatch). Each evaluation is appended
+so a later retry cannot overwrite an earlier decision. Provider response
+bodies, PGNs, IP addresses, and unrelated account data are not retained. The
+backend deletes evidence older than 30 days at startup and every 24 hours; this matches the
+repository's 30-day match retention policy. The database file is owner-readable
+only on POSIX systems. Restrict host and backup access to the backend service
+account and apply the same 30-day deletion period to database backups.
+Operators can review a match's dispute evidence through
+`GET /api/oracle/evidence?game_id=<gameId>`. This route requires an authenticated
+address listed in `ORACLE_ADMIN_ADDRESSES`; it returns the allow-listed evidence
+bundle, including provider lookup and ledger references. The CLI remains
+available for offline exports.
+
+## Wallet identity link proof
+
+An authenticated wallet can request a challenge with
+`POST /api/player-identity/challenge` and `{ "platform": "lichess",
+"username": "alice" }`. The response includes a message bound to that wallet,
+platform, username, and a random nonce. Publish the returned `profileProof` in
+the chess account's public profile bio (Lichess) or location field (Chess.com).
+Sign the SHA-256 digest of the exact UTF-8 message with the wallet's Ed25519
+key, then send `{ "nonce": "…",
+"signature": "<128 hex characters>" }` to `POST /api/player-identity/confirm`.
+Challenges expire after five minutes and a valid proof can be consumed once.
