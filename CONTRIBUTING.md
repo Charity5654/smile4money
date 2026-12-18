@@ -46,7 +46,12 @@ Run lints before opening a PR:
 
 ```bash
 cargo clippy -- -D warnings
+cd apps/frontend && npm run lint
 ```
+
+Follow the layer-specific conventions in [ERROR_HANDLING.md](./ERROR_HANDLING.md).
+The frontend ESLint check rejects non-`Error` throws, empty catches, and
+catch-and-rethrow wrappers.
 
 ## Branch Naming
 
