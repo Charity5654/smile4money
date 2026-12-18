@@ -1,15 +1,36 @@
-import React, { useState, useCallback } from 'react';
+import React, { useState, useCallback, useRef } from 'react';
 import { Address, Networks } from '@stellar/stellar-sdk';
+import { validateAndConvertXlmToStroops, countDecimalPlaces } from '../utils/xlm-precision';
+import { buildCreateMatchReview, type TransactionReviewSummary } from '../hooks/useTransactions';
+import { TransactionReview } from './TransactionReview';
 
 type Platform = 'lichess' | 'chesscom';
 type TokenType = 'xlm' | 'usdc';
 type Status = 'idle' | 'validating' | 'pending' | 'success' | 'error';
+
+/** Data submitted to `onCreateMatch` — the same shape the transaction is built from. */
+interface CreateMatchSubmitData {
+  player2: string;
+  stakeAmount: string;
+  token: TokenType;
+  gameId: string;
+  platform: Platform;
+  platformUsername?: string;
+  networkPassphrase: string;
+  rpcUrl: string;
+}
 
 // Stellar stroop bounds for stake_amount.
 // 1 stroop is the minimum transferable unit; the contract enforces an upper
 // cap of 10 trillion stroops to guard against overflow edge cases.
 const MIN_STAKE_STROOPS = 1n;
 const MAX_STAKE_STROOPS = 10_000_000_000_000n;
+
+// Fee/payout preview (#112) and responsible-play controls (#114).
+import { PayoutBreakdown } from './PayoutBreakdown';
+import { ResponsiblePlay } from './ResponsiblePlay';
+import { checkWagerAllowed } from '../utils/responsible-play';
+import { stakeFromXlmInput } from '../utils/payout';
 
 interface CreateMatchProps {
   contractId: string;
@@ -19,14 +40,7 @@ interface CreateMatchProps {
   apiBaseUrl?: string;
   /** Pre-known game IDs that already have a match; duplicates are rejected. */
   knownGameIds?: string[];
-  onCreateMatch?: (data: {
-    player2: string;
-    stakeAmount: string;
-    token: TokenType;
-    gameId: string;
-    platform: Platform;
-    platformUsername?: string;
-  }) => Promise<string>;
+  onCreateMatch?: (data: CreateMatchSubmitData) => Promise<string>;
 }
 
 interface FormData {
@@ -40,6 +54,7 @@ interface FormData {
 interface FormErrors {
   player2?: string;
   stakeAmount?: string;
+  stakeAmountWarning?: string;
   gameId?: string;
   platformUsername?: string;
   gameValidation?: string;
@@ -77,15 +92,20 @@ function validateForm(data: FormData, knownGameIds: string[] = []): FormErrors {
     errors.stakeAmount = 'Stake amount is required';
   } else {
     const raw = data.stakeAmount.trim();
-    // Reject fractional values — stake_amount is always a whole-number stroop count.
-    if (!/^\d+$/.test(raw)) {
-      errors.stakeAmount = 'Stake amount must be a whole number of stroops';
-    } else {
-      const amount = BigInt(raw);
-      if (amount < MIN_STAKE_STROOPS) {
-        errors.stakeAmount = `Stake amount must be at least 1 stroop`;
-      } else if (amount > MAX_STAKE_STROOPS) {
-        errors.stakeAmount = `Stake amount must be at most ${MAX_STAKE_STROOPS.toLocaleString()} stroops`;
+    const validation = validateAndConvertXlmToStroops(raw);
+    
+    if (!validation.valid) {
+      errors.stakeAmount = validation.message || 'Invalid stake amount';
+    } else if (validation.stroops !== undefined) {
+      // Check bounds
+      if (validation.stroops < MIN_STAKE_STROOPS) {
+        errors.stakeAmount = `Stake amount must be at least 1 stroop (${(1n / BigInt(10_000_000)).toString()} XLM)`;
+      } else if (validation.stroops > MAX_STAKE_STROOPS) {
+        errors.stakeAmount = `Stake amount must be at most ${(MAX_STAKE_STROOPS / BigInt(10_000_000)).toString()} XLM`;
+      }
+      // Set warning if decimal places were provided but capped at 7
+      if (validation.decimals === 7) {
+        errors.stakeAmountWarning = 'Precision capped at 7 decimal places (1 stroop minimum).';
       }
     }
   }
@@ -179,6 +199,13 @@ export function CreateMatch({
   const [token, setToken] = useState<TokenType>('xlm');
   const [matchId, setMatchId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState('');
+  /** Transaction review step shown after validation, before the signature request. */
+  const [review, setReview] = useState<TransactionReviewSummary | null>(null);
+  /** Payload submitted on confirm — mirrors the review fields. */
+  const [reviewPayload, setReviewPayload] = useState<CreateMatchSubmitData | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const [reviewError, setReviewError] = useState<string | null>(null);
+  const submitBtnRef = useRef<HTMLButtonElement>(null);
 
   function updateField(
     key: 'player2' | 'stakeAmount' | 'gameId' | 'platform' | 'platformUsername',
@@ -221,6 +248,18 @@ export function CreateMatch({
         return;
       }
 
+      // Self-exclusion and the stake limit stop the flow before anything is
+      // validated or signed. (#114)
+      const requestedStake = stakeFromXlmInput(formData.stakeAmount);
+      if (requestedStake !== null) {
+        const check = checkWagerAllowed(player1Address, requestedStake);
+        if (!check.allowed) {
+          setErrorMsg(check.message);
+          setStatus('error');
+          return;
+        }
+      }
+
       setStatus('validating');
       setErrorMsg('');
       setErrors((prev) => ({ ...prev, gameValidation: undefined }));
@@ -255,31 +294,86 @@ export function CreateMatch({
         return;
       }
 
-      setStatus('pending');
-
+      // Game validation passed — present the review step before signing.
+      // The review is derived from the same typed inputs used to construct the
+      // transaction, so the user reviews exactly what will be submitted.
       try {
-        const result = await onCreateMatch?.({
+        const stakeValidation = validateAndConvertXlmToStroops(formData.stakeAmount.trim());
+        if (!stakeValidation.valid || stakeValidation.stroops === undefined) {
+          throw new Error('Invalid stake amount');
+        }
+
+        const payload: CreateMatchSubmitData = {
           player2: formData.player2,
-          stakeAmount: formData.stakeAmount,
+          stakeAmount: stakeValidation.stroops.toString(),
           token,
           gameId: formData.gameId,
           platform: formData.platform,
           platformUsername: formData.platformUsername || undefined,
-        });
+          networkPassphrase,
+          rpcUrl,
+        };
 
-        if (result) {
-          setMatchId(result);
-          setStatus('success');
-        } else {
-          throw new Error('Failed to create match');
-        }
+        const summary = buildCreateMatchReview(
+          {
+            player2: formData.player2,
+            stakeAmount: formData.stakeAmount.trim(),
+            token,
+            gameId: formData.gameId,
+            platform: formData.platform,
+          },
+          networkPassphrase === Networks.TESTNET ? 'testnet' : 'mainnet',
+        );
+
+        setReviewPayload(payload);
+        setReview(summary);
+        setStatus('idle');
+        setErrorMsg('');
       } catch (err) {
         setStatus('error');
-        setErrorMsg(err instanceof Error ? err.message : 'Failed to create match');
+        setErrorMsg(err instanceof Error ? err.message : 'Unable to prepare transaction');
+        return;
       }
     },
-    [formData, player1Address, token, apiBaseUrl, knownGameIds, onCreateMatch],
+    [formData, player1Address, token, apiBaseUrl, knownGameIds, onCreateMatch, networkPassphrase, rpcUrl],
   );
+
+  const handleConfirmReview = useCallback(async () => {
+    setSubmitting(true);
+    setReviewError(null);
+    if (!reviewPayload) {
+      setSubmitting(false);
+      return;
+    }
+
+    try {
+      const result = await onCreateMatch?.(reviewPayload);
+      if (result) {
+        setMatchId(result);
+        setStatus('success');
+      } else {
+        throw new Error('Failed to create match');
+      }
+      // Success: clear the review and move focus back to the submit button.
+      setReview(null);
+      setReviewPayload(null);
+    } catch (err) {
+      // Keep the review open so the user can see the error and retry instead
+      // of losing context after a failed signature attempt.
+      setReviewError(err instanceof Error ? err.message : 'Failed to create match');
+    } finally {
+      setSubmitting(false);
+      submitBtnRef.current?.focus?.();
+    }
+  }, [onCreateMatch, reviewPayload]);
+
+  const handleCancelReview = useCallback(() => {
+    setReview(null);
+    setReviewPayload(null);
+    setReviewError(null);
+    setStatus('idle');
+    submitBtnRef.current?.focus();
+  }, []);
 
   function resetForm() {
     setFormData({
@@ -293,6 +387,9 @@ export function CreateMatch({
     setStatus('idle');
     setMatchId(null);
     setErrorMsg('');
+    setReview(null);
+    setReviewPayload(null);
+    setReviewError(null);
   }
 
   const isBusy = status === 'validating' || status === 'pending';
@@ -324,7 +421,17 @@ export function CreateMatch({
       )}
 
       {!matchId && (
-        <form onSubmit={handleSubmit} noValidate data-testid="create-match-form">
+        <>
+          {review ? (
+            <TransactionReview
+              summary={review}
+              onConfirm={handleConfirmReview}
+              onCancel={handleCancelReview}
+              isConfirming={submitting}
+              errorMessage={reviewError ?? undefined}
+            />
+          ) : (
+            <form onSubmit={handleSubmit} noValidate data-testid="create-match-form">
           {/* Token selector */}
           <div className="form-group">
             <label>Stake Token</label>
@@ -372,23 +479,26 @@ export function CreateMatch({
 
           {/* Stake Amount */}
           <div className="form-group">
-            <label htmlFor="stake-amount">Stake Amount (stroops)</label>
+            <label htmlFor="stake-amount">Stake Amount (XLM)</label>
             <input
               id="stake-amount"
-              type="number"
-              min="1"
-              max="10000000000000"
-              step="1"
+              type="text"
+              inputMode="decimal"
               value={formData.stakeAmount}
               onChange={(e) => validateAndUpdate('stakeAmount', e.target.value)}
               disabled={isBusy}
-              placeholder="e.g. 10000000 (= 1 XLM)"
+              placeholder="e.g. 1.5 (converts to 15,000,000 stroops)"
               data-testid="stake-amount-input"
               aria-invalid={!!errors.stakeAmount}
             />
             {errors.stakeAmount && (
               <span className="error-message" data-testid="stake-amount-error">
                 {errors.stakeAmount}
+              </span>
+            )}
+            {errors.stakeAmountWarning && !errors.stakeAmount && (
+              <span className="warning-message" data-testid="stake-amount-warning">
+                ⚠️ {errors.stakeAmountWarning}
               </span>
             )}
           </div>
@@ -479,8 +589,15 @@ export function CreateMatch({
             </div>
           )}
 
+          <PayoutBreakdown
+            stake={stakeFromXlmInput(formData.stakeAmount)}
+            token={token}
+            action="create"
+          />
+
           {/* Submit Button */}
           <button
+            ref={submitBtnRef}
             type="submit"
             className="btn btn-submit"
             disabled={isBusy || hasErrors}
@@ -500,8 +617,12 @@ export function CreateMatch({
               {errorMsg}
             </p>
           )}
-        </form>
+            </form>
+          )}
+        </>
       )}
+
+      <ResponsiblePlay address={player1Address} />
     </div>
   );
 }

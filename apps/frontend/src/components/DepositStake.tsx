@@ -1,16 +1,169 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { Networks, rpc } from '@stellar/stellar-sdk';
+import {
+  Account,
+  Asset,
+  Networks,
+  Operation,
+  TransactionBuilder,
+  nativeToScVal,
+  rpc,
+  scValToNative,
+} from '@stellar/stellar-sdk';
+import type { xdr } from '@stellar/stellar-sdk';
+import { parseMatchState, type MatchDetails } from '../types';
+import { TransactionStatus } from './TransactionStatus';
 
 type DepositStatus = 'idle' | 'loading' | 'pending' | 'success' | 'error' | 'approving';
 type AllowanceStatus = 'unknown' | 'checking' | 'sufficient' | 'insufficient';
 
-interface MatchDetails {
-  stakeAmount: string;
-  token: string;
-  player1: string;
-  player2: string;
-  player1Deposited: boolean;
-  player2Deposited: boolean;
+/** Average Stellar ledger close time in seconds. */
+const LEDGER_CLOSE_SECS = 5;
+
+// Fee/payout preview (#112) and responsible-play enforcement (#114).
+import { PayoutBreakdown } from './PayoutBreakdown';
+import { checkWagerAllowed } from '../utils/responsible-play';
+import { stakeFromStroops } from '../utils/payout';
+
+/**
+ * Compute how many seconds remain before the match times out.
+ *
+ * @param createdLedger    The ledger at which the match was created.
+ * @param timeoutLedgers   The number of ledgers until timeout.
+ * @param currentLedger    The current ledger number.
+ * @param elapsedSeconds   Real-time seconds elapsed since the data was fetched.
+ * @returns Remaining seconds (>= 0); returns 0 when the timeout has already passed.
+ */
+function computeTimeoutSecondsRemaining(
+  createdLedger: number,
+  timeoutLedgers: number,
+  currentLedger: number,
+  elapsedSeconds: number,
+): number {
+  const expirationLedger = createdLedger + timeoutLedgers;
+  const ledgersRemaining = expirationLedger - currentLedger;
+  const secondsFromLedgers = ledgersRemaining * LEDGER_CLOSE_SECS;
+  return Math.max(0, secondsFromLedgers - elapsedSeconds);
+}
+
+/** Format a duration given in seconds into a human-readable string. */
+function formatDuration(totalSeconds: number): string {
+  if (totalSeconds <= 0) return 'Expired';
+  const h = Math.floor(totalSeconds / 3600);
+  const m = Math.floor((totalSeconds % 3600) / 60);
+  const s = Math.floor(totalSeconds % 60);
+  const parts: string[] = [];
+  if (h > 0) parts.push(`${h}h`);
+  if (m > 0 || h > 0) parts.push(`${m}m`);
+  parts.push(`${s}s`);
+  return parts.join(' ');
+}
+
+/**
+ * Fetch a match record from the deployed EscrowContract via Soroban RPC and
+ * map it to the shape the UI renders.
+ *
+ * `get_match` is a read-only view, so we simulate the invocation — no wallet
+ * signature or transaction submission is required. The simulation source only
+ * needs to exist as an account on the ledger; the deployed contract address is
+ * used so this works even before the user connects a wallet.
+ */
+async function fetchMatchFromEscrow({
+  matchId,
+  contractId,
+  rpcUrl,
+  networkPassphrase,
+}: {
+  matchId: string;
+  contractId: string;
+  rpcUrl: string;
+  networkPassphrase: string;
+}): Promise<MatchDetails> {
+  if (!/^\d+$/.test(matchId)) {
+    throw new Error('Invalid match ID');
+  }
+
+  const server = new rpc.Server(rpcUrl);
+  const source = new Account(contractId, '0');
+
+  const tx = new TransactionBuilder(source, {
+    fee: '100',
+    networkPassphrase,
+  })
+    .addOperation(
+      Operation.invokeContractFunction({
+        contract: contractId,
+        function: 'get_match',
+        args: [nativeToScVal(BigInt(matchId), { type: 'u64' })],
+      }),
+    )
+    .setTimeout(30)
+    .build();
+
+  const sim = await server.simulateTransaction(tx);
+
+  if ('error' in sim) {
+    throw new Error(
+      `Could not load match ${matchId}: the escrow contract returned an error (${sim.error})`,
+    );
+  }
+  if (!sim.result?.retval) {
+    throw new Error(`Could not load match ${matchId}: the RPC server returned no result`);
+  }
+
+  return deserializeMatch(sim.result.retval, networkPassphrase, rpcUrl);
+}
+
+/** Convert the ScVal returned by `get_match` into the UI's MatchDetails shape. */
+async function deserializeMatch(
+  returnValue: xdr.ScVal,
+  networkPassphrase: string,
+  rpcUrl: string,
+): Promise<MatchDetails> {
+  const raw = (scValToNative(returnValue) ?? {}) as Record<string, unknown>;
+
+  if (
+    (typeof raw.stake_amount !== 'bigint' && typeof raw.stake_amount !== 'number') ||
+    typeof raw.player1 !== 'string' ||
+    typeof raw.player2 !== 'string' ||
+    typeof raw.player1_deposited !== 'boolean' ||
+    typeof raw.player2_deposited !== 'boolean'
+  ) {
+    throw new Error('Unexpected response from EscrowContract.get_match');
+  }
+
+  const state = parseMatchState(raw.state);
+  const tokenAddress = typeof raw.token === 'string' ? raw.token : '';
+  // The contract stores the native XLM asset as its Soroban contract address;
+  // map it back to the symbol the UI already understands.
+  const nativeTokenAddress = Asset.native().contractId(networkPassphrase);
+
+  // Get created_ledger and timeout_ledgers from the response, or use defaults for testing
+  const createdLedger =
+    typeof raw.created_ledger === 'bigint' || typeof raw.created_ledger === 'number'
+      ? Number(raw.created_ledger)
+      : 0;
+  const timeoutLedgers =
+    typeof raw.timeout_ledgers === 'bigint' || typeof raw.timeout_ledgers === 'number'
+      ? Number(raw.timeout_ledgers)
+      : 120_960; // Default TIMEOUT_LEDGERS from contract
+
+  // Fetch current ledger height from RPC
+  const server = new rpc.Server(rpcUrl);
+  const ledgerResponse = await server.getLatestLedger();
+  const currentLedger = ledgerResponse.sequence;
+
+  return {
+    state,
+    stakeAmount: String(raw.stake_amount),
+    token: tokenAddress === nativeTokenAddress ? 'xlm' : tokenAddress,
+    player1: raw.player1,
+    player2: raw.player2,
+    player1Deposited: raw.player1_deposited,
+    player2Deposited: raw.player2_deposited,
+    createdLedger,
+    timeoutLedgers,
+    currentLedger,
+  };
 }
 
 interface DepositStakeProps {
@@ -44,10 +197,25 @@ export function DepositStake({
   const [errorMsg, setErrorMsg] = useState('');
   const [txHash, setTxHash] = useState<string | null>(null);
   const [allowanceStatus, setAllowanceStatus] = useState<AllowanceStatus>('unknown');
+  /**
+   * Wall-clock seconds elapsed since matchDetails was last set.
+   * Used to advance the timeout countdown without requiring another RPC
+   * round-trip every second.
+   */
+  const [elapsedSecs, setElapsedSecs] = useState(0);
 
   const hasDeposited = (matchDetails: MatchDetails | null): boolean => {
     if (!matchDetails || !playerAddress) return false;
-    return matchDetails.player1Deposited || matchDetails.player2Deposited;
+    // Identify which player is acting by comparing against the stored addresses,
+    // then check only that player's deposit flag. Otherwise a player's deposit
+    // would incorrectly disable the other player's deposit button.
+    if (matchDetails.player1 === playerAddress) {
+      return matchDetails.player1Deposited;
+    }
+    if (matchDetails.player2 === playerAddress) {
+      return matchDetails.player2Deposited;
+    }
+    return false;
   };
 
   const fetchMatchDetails = useCallback(async () => {
@@ -55,23 +223,22 @@ export function DepositStake({
 
     setStatus('loading');
     try {
-      // In a real implementation, this would call the contract's get_match function
-      // For now, we simulate with mock data
-      const mockDetails: MatchDetails = {
-        stakeAmount: '100',
-        token: 'xlm',
-        player1: 'GPLAYER1...',
-        player2: 'GPLAYER2...',
-        player1Deposited: false,
-        player2Deposited: false,
-      };
-      setMatchDetails(mockDetails);
+      const details = await fetchMatchFromEscrow({
+        matchId,
+        contractId,
+        rpcUrl,
+        networkPassphrase,
+      });
+      setMatchDetails(details);
+      // Reset the elapsed-seconds counter whenever we get fresh data so the
+      // countdown stays in sync with the on-chain ledger estimate.
+      setElapsedSecs(0);
       setStatus('idle');
     } catch (err) {
       setStatus('error');
       setErrorMsg(err instanceof Error ? err.message : 'Failed to fetch match details');
     }
-  }, [matchId, contractId]);
+  }, [matchId, contractId, rpcUrl, networkPassphrase]);
 
   useEffect(() => {
     fetchMatchDetails();
@@ -109,6 +276,17 @@ export function DepositStake({
     verifyAllowance();
   }, [allowanceSufficient, verifyAllowance]);
 
+  // Advance the countdown timer every second to keep it in sync with wall-clock time
+  useEffect(() => {
+    if (!matchDetails) return;
+
+    const interval = setInterval(() => {
+      setElapsedSecs((prev) => prev + 1);
+    }, 1000);
+
+    return () => clearInterval(interval);
+  }, [matchDetails]);
+
   const handleApprove = useCallback(async () => {
     if (!matchId) return;
 
@@ -129,6 +307,21 @@ export function DepositStake({
   const handleDeposit = useCallback(async () => {
     if (!matchId) return;
 
+    // Self-exclusion and the stake limit block the deposit before the wallet
+    // is asked to sign. (#114)
+    if (playerAddress) {
+      // Exclusion applies even before the stake is known; the limit needs it.
+      const check = checkWagerAllowed(
+        playerAddress,
+        stakeFromStroops(matchDetails?.stakeAmount) ?? 0n,
+      );
+      if (!check.allowed) {
+        setStatus('error');
+        setErrorMsg(check.message);
+        return;
+      }
+    }
+
     setStatus('pending');
     setErrorMsg('');
     setTxHash(null);
@@ -140,7 +333,7 @@ export function DepositStake({
       setStatus('error');
       setErrorMsg(err instanceof Error ? err.message : 'Deposit transaction failed');
     }
-  }, [matchId, onDeposit]);
+  }, [matchId, onDeposit, playerAddress, matchDetails]);
 
   const isLoading = status === 'loading';
   const isPending = status === 'pending';
@@ -148,11 +341,36 @@ export function DepositStake({
   const isCheckingAllowance = allowanceStatus === 'checking';
   const needsApproval = allowanceStatus === 'insufficient';
 
+  // Compute time remaining before match timeout
+  const timeoutSecondsRemaining =
+    matchDetails && matchDetails.createdLedger && matchDetails.timeoutLedgers
+      ? computeTimeoutSecondsRemaining(
+          matchDetails.createdLedger,
+          matchDetails.timeoutLedgers,
+          matchDetails.currentLedger,
+          elapsedSecs,
+        )
+      : null;
+
+  const isExpired = timeoutSecondsRemaining !== null && timeoutSecondsRemaining === 0;
+
   // Deposit button is disabled when: loading match data, tx already in flight,
-  // player already deposited, allowance is still being checked, or allowance is
-  // insufficient. The isPending guard is the critical one — without it the user
+  // player already deposited, allowance is still being checked, allowance is
+  // insufficient, or timeout has expired. The isPending guard is the critical one — without it the user
   // can click twice and submit duplicate transactions.
-  const isDisabled = isLoading || isPending || hasDeposited(matchDetails) || isCheckingAllowance || needsApproval;
+  const stateReason =
+    matchDetails && matchDetails.state !== 'Pending'
+      ? `Deposits are unavailable: contract state is ${matchDetails.state}.`
+      : null;
+  const isDisabled =
+    !matchDetails ||
+    Boolean(stateReason) ||
+    isLoading ||
+    isPending ||
+    hasDeposited(matchDetails) ||
+    isCheckingAllowance ||
+    needsApproval ||
+    isExpired;
 
   // Loading state
   if (isLoading && !matchDetails) {
@@ -222,7 +440,21 @@ export function DepositStake({
               {matchDetails.player2Deposited ? '✓ Deposited' : 'Pending'}
             </span>
           </p>
+          {timeoutSecondsRemaining !== null && (
+            <p className="timeout-countdown" data-testid="timeout-countdown">
+              <span className="timeout-label">Time to deposit:</span>{' '}
+              <strong className={isExpired ? 'expired' : ''}>{formatDuration(timeoutSecondsRemaining)}</strong>
+            </p>
+          )}
         </div>
+      )}
+
+      {matchDetails && !hasDeposited(matchDetails) && (
+        <PayoutBreakdown
+          stake={stakeFromStroops(matchDetails.stakeAmount)}
+          token={matchDetails.token}
+          action="deposit"
+        />
       )}
 
       {/* Allowance check banner */}
@@ -238,7 +470,7 @@ export function DepositStake({
       )}
 
       {/* Approve button — shown when the escrow contract lacks spending permission */}
-      {needsApproval && !hasDeposited(matchDetails) && (
+      {needsApproval && !stateReason && !hasDeposited(matchDetails) && (
         <>
           <p
             className="feedback warning"
@@ -262,6 +494,24 @@ export function DepositStake({
         </>
       )}
 
+      {stateReason && (
+        <p role="status" data-testid="deposit-state-reason">
+          {stateReason}
+        </p>
+      )}
+
+      {/* Match timeout expired */}
+      {isExpired && (
+        <p
+          className="feedback error"
+          role="alert"
+          data-testid="timeout-expired"
+          aria-live="polite"
+        >
+          Match deposit window has expired. No further deposits are allowed.
+        </p>
+      )}
+
       <button
         type="button"
         className="btn btn-deposit"
@@ -276,27 +526,21 @@ export function DepositStake({
             ? 'Already Deposited'
             : isCheckingAllowance
               ? 'Checking allowance…'
-              : 'Deposit Stake'}
+              : isExpired
+                ? 'Deposit Window Expired'
+                : 'Deposit Stake'}
       </button>
 
-      {/* Success */}
-      {status === 'success' && (
-        <p className="feedback success" role="status" data-testid="deposit-success">
-          Deposit successful!
-          {txHash && (
-            <span className="tx-hash" data-testid="deposit-tx-hash">
-              Tx: {txHash.slice(0, 8)}...{txHash.slice(-8)}
-            </span>
-          )}
-        </p>
-      )}
-
-      {/* Error */}
-      {status === 'error' && matchDetails && (
-        <p className="feedback error" role="alert" data-testid="deposit-error-msg">
-          {errorMsg}
-        </p>
-      )}
+      {/* Transaction status with aria-live announcements */}
+      <TransactionStatus
+        status={status === 'loading' ? 'idle' : (status as any)}
+        pendingMessage="Depositing stake…"
+        successMessage="Deposit successful!"
+        errorMessage={errorMsg}
+        txHash={txHash}
+        testId="deposit-status"
+        className="mt-4"
+      />
     </div>
   );
 }

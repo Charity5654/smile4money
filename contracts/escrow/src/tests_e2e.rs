@@ -87,7 +87,7 @@ fn test_e2e_lifecycle_player1_wins() {
         &player1,
         &player2,
         &stake,
-        &token,
+        &Some(token),
         &game_id,
         &Platform::Lichess,
     );
@@ -98,7 +98,9 @@ fn test_e2e_lifecycle_player1_wins() {
     assert!(!m.player1_deposited);
     assert!(!m.player2_deposited);
     assert!(!client.is_funded(&match_id));
-    assert_eq!(client.get_escrow_balance(&match_id), 0);
+    let (balances, total) = client.get_escrow_balance(&match_id);
+    assert_eq!(total, 0u128);
+    assert_eq!(balances.get(token.clone()), Some(0u128));
 
     // Balances unchanged after creation
     assert_eq!(token_client.balance(&player1), 1_000);
@@ -112,7 +114,7 @@ fn test_e2e_lifecycle_player1_wins() {
     assert!(m.player1_deposited);
     assert!(!m.player2_deposited);
     assert!(!client.is_funded(&match_id));
-    assert_eq!(client.get_escrow_balance(&match_id), stake);
+    assert_eq!(client.get_escrow_balance(&match_id), stake as u128);
     assert_eq!(token_client.balance(&player1), 1_000 - stake);
     assert_eq!(token_client.balance(&player2), 1_000); // untouched
 
@@ -124,7 +126,7 @@ fn test_e2e_lifecycle_player1_wins() {
     assert!(m.player1_deposited);
     assert!(m.player2_deposited);
     assert!(client.is_funded(&match_id));
-    assert_eq!(client.get_escrow_balance(&match_id), stake * 2);
+    assert_eq!(client.get_escrow_balance(&match_id), (stake * 2) as u128);
     assert_eq!(token_client.balance(&player1), 1_000 - stake);
     assert_eq!(token_client.balance(&player2), 1_000 - stake);
 
@@ -157,7 +159,7 @@ fn test_e2e_lifecycle_player1_wins() {
     assert_eq!(token_client.balance(&player2), 1_000 - stake); // net loss = stake
 
     // Escrow is empty
-    assert_eq!(client.get_escrow_balance(&match_id), 0);
+    assert_eq!(client.get_escrow_balance(&match_id), 0u128);
 }
 
 // ---------------------------------------------------------------------------
@@ -179,7 +181,7 @@ fn test_e2e_lifecycle_player2_wins() {
         &player1,
         &player2,
         &stake,
-        &token,
+        &Some(token),
         &game_id,
         &Platform::ChessDotCom,
     );
@@ -189,11 +191,11 @@ fn test_e2e_lifecycle_player2_wins() {
     // -- Both players deposit ------------------------------------------------
     client.deposit(&match_id, &player1);
     assert_eq!(client.get_match(&match_id).state, MatchState::Pending);
-    assert_eq!(client.get_escrow_balance(&match_id), stake);
+    assert_eq!(client.get_escrow_balance(&match_id), stake as u128);
 
     client.deposit(&match_id, &player2);
     assert_eq!(client.get_match(&match_id).state, MatchState::Active);
-    assert_eq!(client.get_escrow_balance(&match_id), stake * 2);
+    assert_eq!(client.get_escrow_balance(&match_id), (stake * 2) as u128);
     assert!(client.is_funded(&match_id));
 
     // -- Oracle submits result -- Player 2 wins ------------------------------
@@ -220,7 +222,7 @@ fn test_e2e_lifecycle_player2_wins() {
     // Player 2 receives the full pot; player 1 loses their stake
     assert_eq!(token_client.balance(&player2), 1_000 + stake); // net gain = stake
     assert_eq!(token_client.balance(&player1), 1_000 - stake); // net loss = stake
-    assert_eq!(client.get_escrow_balance(&match_id), 0);
+    assert_eq!(client.get_escrow_balance(&match_id), 0u128);
 }
 
 // ---------------------------------------------------------------------------
@@ -242,23 +244,23 @@ fn test_e2e_lifecycle_draw() {
         &player1,
         &player2,
         &stake,
-        &token,
+        &Some(token),
         &game_id,
         &Platform::Lichess,
     );
 
     assert_eq!(client.get_match(&match_id).state, MatchState::Pending);
-    assert_eq!(client.get_escrow_balance(&match_id), 0);
+    assert_eq!(client.get_escrow_balance(&match_id), 0u128);
 
     // -- Both players deposit (reversed order to confirm order independence) -
     client.deposit(&match_id, &player2);
     assert_eq!(client.get_match(&match_id).state, MatchState::Pending);
-    assert_eq!(client.get_escrow_balance(&match_id), stake);
+    assert_eq!(client.get_escrow_balance(&match_id), stake as u128);
     assert_eq!(token_client.balance(&player2), 1_000 - stake);
 
     client.deposit(&match_id, &player1);
     assert_eq!(client.get_match(&match_id).state, MatchState::Active);
-    assert_eq!(client.get_escrow_balance(&match_id), stake * 2);
+    assert_eq!(client.get_escrow_balance(&match_id), (stake * 2) as u128);
     assert!(client.is_funded(&match_id));
 
     // -- Oracle submits result -- Draw ----------------------------------------
@@ -285,7 +287,7 @@ fn test_e2e_lifecycle_draw() {
     // Both players are refunded their exact stake -- net change is zero
     assert_eq!(token_client.balance(&player1), 1_000);
     assert_eq!(token_client.balance(&player2), 1_000);
-    assert_eq!(client.get_escrow_balance(&match_id), 0);
+    assert_eq!(client.get_escrow_balance(&match_id), 0u128);
 }
 
 // ---------------------------------------------------------------------------
@@ -308,7 +310,7 @@ fn test_e2e_all_three_outcomes_sequential() {
         &player1,
         &player2,
         &stake,
-        &token,
+        &Some(token),
         &String::from_str(&env, "seq-game-0"),
         &Platform::Lichess,
     );
@@ -332,7 +334,7 @@ fn test_e2e_all_three_outcomes_sequential() {
         &player1,
         &player2,
         &stake,
-        &token,
+        &Some(token),
         &String::from_str(&env, "seq-game-1"),
         &Platform::ChessDotCom,
     );
@@ -356,7 +358,7 @@ fn test_e2e_all_three_outcomes_sequential() {
         &player1,
         &player2,
         &stake,
-        &token,
+        &Some(token),
         &String::from_str(&env, "seq-game-2"),
         &Platform::Lichess,
     );
@@ -400,7 +402,7 @@ fn test_e2e_unauthorized_oracle_rejected() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &game_id,
         &Platform::Lichess,
     );
@@ -436,7 +438,7 @@ fn test_e2e_game_id_mismatch_rejected() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &real_game_id,
         &Platform::Lichess,
     );
@@ -468,7 +470,7 @@ fn test_e2e_submit_result_on_pending_match_fails() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &game_id,
         &Platform::Lichess,
     );
@@ -497,7 +499,7 @@ fn test_e2e_no_double_payout_after_completion() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &game_id,
         &Platform::Lichess,
     );
@@ -533,7 +535,7 @@ fn test_e2e_deposit_into_completed_match_fails() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &game_id,
         &Platform::Lichess,
     );
@@ -557,7 +559,7 @@ fn test_e2e_deposit_into_cancelled_match_fails() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "e2e-dep-cancelled"),
         &Platform::Lichess,
     );
@@ -587,21 +589,21 @@ fn test_e2e_escrow_balance_full_lifecycle() {
         &player1,
         &player2,
         &stake,
-        &token,
+        &Some(token),
         &game_id,
         &Platform::ChessDotCom,
     );
 
-    assert_eq!(client.get_escrow_balance(&match_id), 0);
+    assert_eq!(client.get_escrow_balance(&match_id), 0u128);
 
     client.deposit(&match_id, &player1);
-    assert_eq!(client.get_escrow_balance(&match_id), stake);
+    assert_eq!(client.get_escrow_balance(&match_id), stake as u128);
 
     client.deposit(&match_id, &player2);
-    assert_eq!(client.get_escrow_balance(&match_id), stake * 2);
+    assert_eq!(client.get_escrow_balance(&match_id), (stake * 2) as u128);
 
     client.submit_result(&match_id, &game_id, &Winner::Player1, &oracle);
-    assert_eq!(client.get_escrow_balance(&match_id), 0);
+    assert_eq!(client.get_escrow_balance(&match_id), 0u128);
 }
 
 // ---------------------------------------------------------------------------
@@ -627,7 +629,7 @@ fn test_e2e_event_sequence_full_lifecycle() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &game_id,
         &Platform::Lichess,
     );
@@ -702,14 +704,14 @@ fn test_e2e_event_sequence_full_lifecycle() {
 }
 
 // ---------------------------------------------------------------------------
-// Issue #1123 — E2E: override_result then finalize_result payout path
+// Issue #1123 â€” E2E: override_result then finalize_result payout path
 // ---------------------------------------------------------------------------
 //
 // Scenario:
-//   1. Oracle submits Player1 wins → match enters PendingResult.
+//   1. Oracle submits Player1 wins â†’ match enters PendingResult.
 //   2. Admin calls override_result to change the winner to Player2.
 //   3. Advance ledger past DISPUTE_WINDOW_LEDGERS (17 280).
-//   4. Anyone calls finalize_result → payout executes.
+//   4. Anyone calls finalize_result â†’ payout executes.
 //   5. Assert Player2 receives the full pot; Player1 receives nothing extra.
 
 /// E2E test: oracle submits Player1 wins, admin overrides to Player2 wins,
@@ -723,12 +725,12 @@ fn test_e2e_override_result_then_finalize_payout_to_player2() {
     let stake: i128 = 200;
     let game_id = String::from_str(&env, "e2e-override-finalize");
 
-    // ── Step 1: Create and fund the match ────────────────────────────────────
+    // â”€â”€ Step 1: Create and fund the match â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     let match_id = client.create_match(
         &player1,
         &player2,
         &stake,
-        &token,
+        &Some(token),
         &game_id,
         &Platform::Lichess,
     );
@@ -736,24 +738,24 @@ fn test_e2e_override_result_then_finalize_payout_to_player2() {
     client.deposit(&match_id, &player2);
 
     assert_eq!(client.get_match(&match_id).state, MatchState::Active);
-    assert_eq!(client.get_escrow_balance(&match_id), stake * 2);
+    assert_eq!(client.get_escrow_balance(&match_id), (stake * 2) as u128);
 
     // Snapshot balances after both deposits (each player deposited `stake`)
     let p1_after_deposit = token_client.balance(&player1);
     let p2_after_deposit = token_client.balance(&player2);
 
-    // ── Step 2: Oracle submits Player1 wins ─────────────────────────────────
+    // â”€â”€ Step 2: Oracle submits Player1 wins â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     client.submit_result(&match_id, &game_id, &Winner::Player1, &oracle);
 
     let m = client.get_match(&match_id);
     assert_eq!(m.state, MatchState::PendingResult);
     assert_eq!(m.pending_winner, OptionalWinner::Some(Winner::Player1));
 
-    // Balances must be unchanged — no payout yet
+    // Balances must be unchanged â€” no payout yet
     assert_eq!(token_client.balance(&player1), p1_after_deposit);
     assert_eq!(token_client.balance(&player2), p2_after_deposit);
 
-    // ── Step 3: Admin overrides to Player2 wins ─────────────────────────────
+    // â”€â”€ Step 3: Admin overrides to Player2 wins â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     client.override_result(&match_id, &Winner::Player2, &admin);
 
     let m = client.get_match(&match_id);
@@ -764,23 +766,23 @@ fn test_e2e_override_result_then_finalize_payout_to_player2() {
         "pending_winner must reflect the overridden result"
     );
 
-    // Balances still unchanged — still within dispute window
+    // Balances still unchanged â€” still within dispute window
     assert_eq!(token_client.balance(&player1), p1_after_deposit);
     assert_eq!(token_client.balance(&player2), p2_after_deposit);
 
     // ── Step 4: Advance ledger past the dispute window ───────────────────────
-    // DISPUTE_WINDOW_LEDGERS = 17_280; advance by 17_281 to clear the boundary.
+    // Advance by DISPUTE_WINDOW_LEDGERS + 1 to clear the boundary.
     let current = env.ledger().sequence();
-    env.ledger().set_sequence_number(current + 17_281);
+    env.ledger().set_sequence_number(current + crate::DISPUTE_WINDOW_LEDGERS + 1);
 
-    // ── Step 5: Finalize result — payout goes to Player2 ────────────────────
+    // â”€â”€ Step 5: Finalize result â€” payout goes to Player2 â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     client.finalize_result(&match_id, &player1);
 
-    // ── Verify state ─────────────────────────────────────────────────────────
+    // â”€â”€ Verify state â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     let m = client.get_match(&match_id);
     assert_eq!(m.state, MatchState::Completed, "match must be Completed after finalize");
 
-    // Player2 receives the full pot (2 × stake); Player1 receives nothing
+    // Player2 receives the full pot (2 Ã— stake); Player1 receives nothing
     assert_eq!(
         token_client.balance(&player2),
         p2_after_deposit + stake * 2,
@@ -793,9 +795,9 @@ fn test_e2e_override_result_then_finalize_payout_to_player2() {
     );
 
     // Escrow must be empty
-    assert_eq!(client.get_escrow_balance(&match_id), 0);
+    assert_eq!(client.get_escrow_balance(&match_id), 0u128);
 
-    // ── Verify completed event carries the overridden winner ─────────────────
+    // â”€â”€ Verify completed event carries the overridden winner â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     let events = env.events().all();
     let completed_topics = vec![
         &env,
@@ -828,7 +830,7 @@ fn test_e2e_override_draw_to_player1_wins() {
         &player1,
         &player2,
         &stake,
-        &token,
+        &Some(token),
         &game_id,
         &Platform::ChessDotCom,
     );
@@ -848,18 +850,18 @@ fn test_e2e_override_draw_to_player1_wins() {
 
     // Advance past dispute window and finalize
     let current = env.ledger().sequence();
-    env.ledger().set_sequence_number(current + 17_281);
+    env.ledger().set_sequence_number(current + crate::DISPUTE_WINDOW_LEDGERS + 1);
     client.finalize_result(&match_id, &player1);
 
     assert_eq!(client.get_match(&match_id).state, MatchState::Completed);
     // Player1 wins the full pot
     assert_eq!(token_client.balance(&player1), 1_000 + stake); // net gain = stake
     assert_eq!(token_client.balance(&player2), 1_000 - stake); // net loss = stake
-    assert_eq!(client.get_escrow_balance(&match_id), 0);
+    assert_eq!(client.get_escrow_balance(&match_id), 0u128);
 }
 
 /// E2E test: verify that override_result is rejected once the dispute window
-/// has expired — callers must use finalize_result after the window closes.
+/// has expired â€” callers must use finalize_result after the window closes.
 #[test]
 fn test_e2e_override_result_rejected_after_window_expires() {
     let (env, contract_id, oracle, player1, player2, token, admin, _safe_address) = setup_e2e();
@@ -871,7 +873,7 @@ fn test_e2e_override_result_rejected_after_window_expires() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &game_id,
         &Platform::Lichess,
     );
@@ -881,7 +883,7 @@ fn test_e2e_override_result_rejected_after_window_expires() {
 
     // Advance past the dispute window
     let current = env.ledger().sequence();
-    env.ledger().set_sequence_number(current + 17_281);
+    env.ledger().set_sequence_number(current + crate::DISPUTE_WINDOW_LEDGERS + 1);
 
     // override_result must now be rejected
     assert_eq!(
@@ -903,7 +905,7 @@ fn test_e2e_finalize_result_rejected_during_dispute_window() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &game_id,
         &Platform::Lichess,
     );
@@ -911,7 +913,7 @@ fn test_e2e_finalize_result_rejected_during_dispute_window() {
     client.deposit(&match_id, &player2);
     client.submit_result(&match_id, &game_id, &Winner::Player1, &oracle);
 
-    // Dispute window is still open — finalize must be rejected
+    // Dispute window is still open â€” finalize must be rejected
     assert_eq!(
         client.try_finalize_result(&match_id, &player1),
         Err(Ok(Error::DisputeWindowActive)),
@@ -920,4 +922,213 @@ fn test_e2e_finalize_result_rejected_during_dispute_window() {
 
     // Match must still be PendingResult
     assert_eq!(client.get_match(&match_id).state, MatchState::PendingResult);
+}
+
+// ---------------------------------------------------------------------------
+// Issue #2082 -- Graceful shutdown (pause / unpause) end-to-end
+// ---------------------------------------------------------------------------
+//
+// Scenario:
+//   1. Create and fund a match (both deposits) -> Active.
+//   2. Admin pauses the contract.
+//   3. New match creation is rejected while paused.
+//   4. The already-Active match can still complete via submit_result and
+//      finalize_result (in-flight transactions settle).
+//   5. Withdrawals are blocked while paused.
+//   6. Admin unpauses -> normal operation resumes (new matches can be created).
+
+/// Full graceful-shutdown flow: pause blocks new matches and withdrawals while
+/// allowing an in-flight match to complete, then unpause restores operation.
+#[test]
+fn test_e2e_graceful_shutdown_flow() {
+    let (env, contract_id, oracle, player1, player2, token, admin, _safe_address) = setup_e2e();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let token_client = TokenClient::new(&env, &token);
+
+    let stake: i128 = 200;
+    let game_id = String::from_str(&env, "e2e-shutdown-active");
+
+    // -- Step 1: Create and fund an in-flight match --------------------------
+    let match_id = client.create_match(
+        &player1,
+        &player2,
+        &stake,
+        &Some(token),
+        &game_id,
+        &Platform::Lichess,
+    );
+    client.deposit(&match_id, &player1);
+    client.deposit(&match_id, &player2);
+
+    assert_eq!(client.get_match(&match_id).state, MatchState::Active);
+    assert_eq!(client.get_escrow_balance(&match_id), (stake * 2) as u128);
+
+    let p1_after_deposit = token_client.balance(&player1);
+    let p2_after_deposit = token_client.balance(&player2);
+
+    // -- Step 2: Admin pauses the contract -----------------------------------
+    client.pause(&admin);
+
+    // -- Step 3: New match creation is rejected while paused -----------------
+    let new_game_id = String::from_str(&env, "e2e-shutdown-new");
+    let create_result = client.try_create_match(
+        &player1,
+        &player2,
+        &stake,
+        &Some(token.clone()),
+        &new_game_id,
+        &Platform::Lichess,
+    );
+    assert!(
+        create_result.is_err(),
+        "create_match must be rejected while the contract is paused"
+    );
+
+    // -- Step 4: Withdrawals are blocked while paused ------------------------
+    let withdraw_result = client.try_withdraw(&match_id, &player1);
+    assert!(
+        withdraw_result.is_err(),
+        "withdraw must be blocked while the contract is paused"
+    );
+
+    // -- Step 5: The in-flight match can still complete ----------------------
+    // Oracle submits the result -> match enters PendingResult (no payout yet).
+    client.submit_result(&match_id, &game_id, &Winner::Player1, &oracle);
+    assert_eq!(client.get_match(&match_id).state, MatchState::PendingResult);
+
+    // Balances unchanged -- payout deferred until finalize.
+    assert_eq!(token_client.balance(&player1), p1_after_deposit);
+    assert_eq!(token_client.balance(&player2), p2_after_deposit);
+
+    // Advance past the dispute window and finalize -> payout executes even
+    // though the contract is still paused.
+    let current = env.ledger().sequence();
+    env.ledger().set_sequence_number(current + crate::DISPUTE_WINDOW_LEDGERS + 1);
+    client.finalize_result(&match_id, &player1);
+
+    assert_eq!(client.get_match(&match_id).state, MatchState::Completed);
+    assert_eq!(token_client.balance(&player1), p1_after_deposit + stake * 2);
+    assert_eq!(token_client.balance(&player2), p2_after_deposit);
+    assert_eq!(client.get_escrow_balance(&match_id), 0u128);
+
+    // -- Step 6: Unpause restores normal operation ---------------------------
+    client.unpause(&admin);
+
+    let resumed_game_id = String::from_str(&env, "e2e-shutdown-resumed");
+    let resumed_id = client.create_match(
+        &player1,
+        &player2,
+        &stake,
+        &Some(token),
+        &resumed_game_id,
+        &Platform::Lichess,
+    );
+    assert_eq!(client.get_match(&resumed_id).state, MatchState::Pending);
+
+    // The resumed match can be funded and completed normally.
+    client.deposit(&resumed_id, &player1);
+    client.deposit(&resumed_id, &player2);
+    assert_eq!(client.get_match(&resumed_id).state, MatchState::Active);
+
+    client.submit_result(&resumed_id, &resumed_game_id, &Winner::Draw, &oracle);
+    assert_eq!(client.get_match(&resumed_id).state, MatchState::PendingResult);
+
+    let current = env.ledger().sequence();
+    env.ledger().set_sequence_number(current + crate::DISPUTE_WINDOW_LEDGERS + 1);
+    client.finalize_result(&resumed_id, &player1);
+    assert_eq!(client.get_match(&resumed_id).state, MatchState::Completed);
+    assert_eq!(client.get_escrow_balance(&resumed_id), 0u128);
+}
+
+/// While paused, an already-Active match must still be able to complete via
+/// the immediate `submit_result` payout path (no dispute window involved).
+#[test]
+fn test_e2e_pause_allows_active_match_to_complete() {
+    let (env, contract_id, oracle, player1, player2, token, admin, _safe_address) = setup_e2e();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let token_client = TokenClient::new(&env, &token);
+
+    let stake: i128 = 100;
+    let game_id = String::from_str(&env, "e2e-pause-complete");
+
+    let match_id = client.create_match(
+        &player1,
+        &player2,
+        &stake,
+        &Some(token),
+        &game_id,
+        &Platform::Lichess,
+    );
+    client.deposit(&match_id, &player1);
+    client.deposit(&match_id, &player2);
+    assert_eq!(client.get_match(&match_id).state, MatchState::Active);
+
+    // Pause the contract mid-match.
+    client.pause(&admin);
+
+    // The active match must still be able to settle.
+    client.submit_result(&match_id, &game_id, &Winner::Player2, &oracle);
+    assert_eq!(client.get_match(&match_id).state, MatchState::PendingResult);
+
+    let current = env.ledger().sequence();
+    env.ledger().set_sequence_number(current + crate::DISPUTE_WINDOW_LEDGERS + 1);
+    client.finalize_result(&match_id, &player1);
+
+    assert_eq!(client.get_match(&match_id).state, MatchState::Completed);
+    assert_eq!(token_client.balance(&player2), 1_000 + stake);
+    assert_eq!(token_client.balance(&player1), 1_000 - stake);
+    assert_eq!(client.get_escrow_balance(&match_id), 0u128);
+}
+
+/// Deposits into an existing (Pending) match must be blocked while paused,
+/// since a paused contract must not accept new funds.
+#[test]
+fn test_e2e_pause_blocks_deposits() {
+    let (env, contract_id, _oracle, player1, player2, token, admin, _safe_address) = setup_e2e();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let game_id = String::from_str(&env, "e2e-pause-deposit");
+
+    let match_id = client.create_match(
+        &player1,
+        &player2,
+        &100,
+        &Some(token),
+        &game_id,
+        &Platform::Lichess,
+    );
+
+    client.pause(&admin);
+
+    let deposit_result = client.try_deposit(&match_id, &player1);
+    assert!(
+        deposit_result.is_err(),
+        "deposit must be blocked while the contract is paused"
+    );
+
+    // Match remains Pending with no funds escrowed.
+    assert_eq!(client.get_match(&match_id).state, MatchState::Pending);
+    assert_eq!(client.get_escrow_balance(&match_id), 0u128);
+
+    // After unpause, the deposit succeeds normally.
+    client.unpause(&admin);
+    client.deposit(&match_id, &player1);
+    assert_eq!(client.get_escrow_balance(&match_id), 100u128);
+}
+
+/// Only the admin may pause/unpause; a non-admin caller must be rejected.
+#[test]
+fn test_e2e_pause_requires_admin() {
+    let (env, contract_id, _oracle, player1, _player2, _token, _admin, _safe_address) = setup_e2e();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let impostor = Address::generate(&env);
+    assert!(
+        client.try_pause(&impostor).is_err(),
+        "non-admin must not be able to pause the contract"
+    );
+    assert!(
+        client.try_unpause(&impostor).is_err(),
+        "non-admin must not be able to unpause the contract"
+    );
 }

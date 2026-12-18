@@ -101,6 +101,13 @@ exports[`ClaimBurn — snapshots > matches snapshot: connected state (claim mode
         Claim
       </button>
     </form>
+    <div
+      aria-atomic="true"
+      aria-live="polite"
+      class="rounded-lg p-3 text-sm font-medium transition-all duration-200 overflow-hidden hidden mt-4"
+      data-testid="claim-burn-status"
+      role="status"
+    />
   </div>
   <div
     aria-atomic="true"
@@ -188,6 +195,13 @@ exports[`ClaimBurn — snapshots > matches snapshot: connected state in burn mod
         Claim
       </button>
     </form>
+    <div
+      aria-atomic="true"
+      aria-live="polite"
+      class="rounded-lg p-3 text-sm font-medium transition-all duration-200 overflow-hidden hidden mt-4"
+      data-testid="claim-burn-status"
+      role="status"
+    />
   </div>
   <div
     aria-atomic="true"
@@ -322,6 +336,13 @@ exports[`ClaimBurn — snapshots > matches snapshot: connected state with public
         Claim
       </button>
     </form>
+    <div
+      aria-atomic="true"
+      aria-live="polite"
+      class="rounded-lg p-3 text-sm font-medium transition-all duration-200 overflow-hidden hidden mt-4"
+      data-testid="claim-burn-status"
+      role="status"
+    />
   </div>
   <div
     aria-atomic="true"
@@ -541,6 +562,30 @@ exports[`CreateMatch — snapshots > matches snapshot: Chess.com platform select
     >
       Create New Match
     </h2>
+    <aside
+      aria-label="Wagering eligibility"
+      class="mb-4 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-100"
+      data-testid="eligibility-notice"
+      role="note"
+    >
+      <p>
+        <strong>
+          Real-money wagering is restricted.
+        </strong>
+         It is only for people aged 
+        18
+        + (or older where local law requires) who are located in a jurisdiction where it is legal and that this service supports.
+         
+        This deployment has not published a list of supported jurisdictions, so do not wager real funds.
+         
+        You are responsible for checking that wagering is legal where you are.
+      </p>
+      <p
+        class="mt-1"
+      >
+        You are on a test network: stakes use test tokens with no real value.
+      </p>
+    </aside>
     <form
       data-testid="create-match-form"
       novalidate=""
@@ -597,17 +642,15 @@ exports[`CreateMatch — snapshots > matches snapshot: Chess.com platform select
         <label
           for="stake-amount"
         >
-          Stake Amount (stroops)
+          Stake Amount (XLM)
         </label>
         <input
           aria-invalid="false"
           data-testid="stake-amount-input"
           id="stake-amount"
-          max="10000000000000"
-          min="1"
-          placeholder="e.g. 10000000 (= 1 XLM)"
-          step="1"
-          type="number"
+          inputmode="decimal"
+          placeholder="e.g. 1.5 (converts to 15,000,000 stroops)"
+          type="text"
           value=""
         />
       </div>
@@ -666,6 +709,92 @@ exports[`CreateMatch — snapshots > matches snapshot: Chess.com platform select
         Create Match
       </button>
     </form>
+    <section
+      aria-label="Responsible play"
+      class="responsible-play"
+      data-testid="responsible-play"
+    >
+      <h3>
+        Responsible play
+      </h3>
+      <p
+        class="field-hint"
+      >
+        These controls apply to this app in this browser only. They are not enforced by the contract.
+      </p>
+      <div
+        class="form-group"
+      >
+        <p
+          class="field-hint"
+        >
+          Take a break from wagering:
+        </p>
+        <div
+          aria-label="Self-exclusion period"
+          class="self-exclusion-periods"
+          role="group"
+        >
+          <button
+            class="btn"
+            data-testid="self-exclusion-24h"
+            type="button"
+          >
+            24 hours
+          </button>
+          <button
+            class="btn"
+            data-testid="self-exclusion-7d"
+            type="button"
+          >
+            7 days
+          </button>
+          <button
+            class="btn"
+            data-testid="self-exclusion-30d"
+            type="button"
+          >
+            30 days
+          </button>
+          <button
+            class="btn"
+            data-testid="self-exclusion-6m"
+            type="button"
+          >
+            6 months
+          </button>
+        </div>
+      </div>
+      <div
+        class="form-group"
+      >
+        <label
+          for="stake-limit"
+        >
+          Maximum stake per match
+        </label>
+        <p
+          class="field-hint"
+          data-testid="stake-limit-current"
+        >
+          No limit set.
+        </p>
+        <input
+          data-testid="stake-limit-input"
+          id="stake-limit"
+          inputmode="decimal"
+          type="text"
+          value=""
+        />
+        <button
+          class="btn"
+          data-testid="stake-limit-save"
+          type="button"
+        >
+          Set limit
+        </button>
+      </div>
+    </section>
   </div>
 </div>
 `;
@@ -681,6 +810,30 @@ exports[`CreateMatch — snapshots > matches snapshot: USDC token selected 1`] =
     >
       Create New Match
     </h2>
+    <aside
+      aria-label="Wagering eligibility"
+      class="mb-4 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-100"
+      data-testid="eligibility-notice"
+      role="note"
+    >
+      <p>
+        <strong>
+          Real-money wagering is restricted.
+        </strong>
+         It is only for people aged 
+        18
+        + (or older where local law requires) who are located in a jurisdiction where it is legal and that this service supports.
+         
+        This deployment has not published a list of supported jurisdictions, so do not wager real funds.
+         
+        You are responsible for checking that wagering is legal where you are.
+      </p>
+      <p
+        class="mt-1"
+      >
+        You are on a test network: stakes use test tokens with no real value.
+      </p>
+    </aside>
     <form
       data-testid="create-match-form"
       novalidate=""
@@ -737,17 +890,15 @@ exports[`CreateMatch — snapshots > matches snapshot: USDC token selected 1`] =
         <label
           for="stake-amount"
         >
-          Stake Amount (stroops)
+          Stake Amount (XLM)
         </label>
         <input
           aria-invalid="false"
           data-testid="stake-amount-input"
           id="stake-amount"
-          max="10000000000000"
-          min="1"
-          placeholder="e.g. 10000000 (= 1 XLM)"
-          step="1"
-          type="number"
+          inputmode="decimal"
+          placeholder="e.g. 1.5 (converts to 15,000,000 stroops)"
+          type="text"
           value=""
         />
       </div>
@@ -806,6 +957,92 @@ exports[`CreateMatch — snapshots > matches snapshot: USDC token selected 1`] =
         Create Match
       </button>
     </form>
+    <section
+      aria-label="Responsible play"
+      class="responsible-play"
+      data-testid="responsible-play"
+    >
+      <h3>
+        Responsible play
+      </h3>
+      <p
+        class="field-hint"
+      >
+        These controls apply to this app in this browser only. They are not enforced by the contract.
+      </p>
+      <div
+        class="form-group"
+      >
+        <p
+          class="field-hint"
+        >
+          Take a break from wagering:
+        </p>
+        <div
+          aria-label="Self-exclusion period"
+          class="self-exclusion-periods"
+          role="group"
+        >
+          <button
+            class="btn"
+            data-testid="self-exclusion-24h"
+            type="button"
+          >
+            24 hours
+          </button>
+          <button
+            class="btn"
+            data-testid="self-exclusion-7d"
+            type="button"
+          >
+            7 days
+          </button>
+          <button
+            class="btn"
+            data-testid="self-exclusion-30d"
+            type="button"
+          >
+            30 days
+          </button>
+          <button
+            class="btn"
+            data-testid="self-exclusion-6m"
+            type="button"
+          >
+            6 months
+          </button>
+        </div>
+      </div>
+      <div
+        class="form-group"
+      >
+        <label
+          for="stake-limit"
+        >
+          Maximum stake per match
+        </label>
+        <p
+          class="field-hint"
+          data-testid="stake-limit-current"
+        >
+          No limit set.
+        </p>
+        <input
+          data-testid="stake-limit-input"
+          id="stake-limit"
+          inputmode="decimal"
+          type="text"
+          value=""
+        />
+        <button
+          class="btn"
+          data-testid="stake-limit-save"
+          type="button"
+        >
+          Set limit
+        </button>
+      </div>
+    </section>
   </div>
 </div>
 `;
@@ -821,6 +1058,30 @@ exports[`CreateMatch — snapshots > matches snapshot: default state (XLM / Lich
     >
       Create New Match
     </h2>
+    <aside
+      aria-label="Wagering eligibility"
+      class="mb-4 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-100"
+      data-testid="eligibility-notice"
+      role="note"
+    >
+      <p>
+        <strong>
+          Real-money wagering is restricted.
+        </strong>
+         It is only for people aged 
+        18
+        + (or older where local law requires) who are located in a jurisdiction where it is legal and that this service supports.
+         
+        This deployment has not published a list of supported jurisdictions, so do not wager real funds.
+         
+        You are responsible for checking that wagering is legal where you are.
+      </p>
+      <p
+        class="mt-1"
+      >
+        You are on a test network: stakes use test tokens with no real value.
+      </p>
+    </aside>
     <form
       data-testid="create-match-form"
       novalidate=""
@@ -877,17 +1138,15 @@ exports[`CreateMatch — snapshots > matches snapshot: default state (XLM / Lich
         <label
           for="stake-amount"
         >
-          Stake Amount (stroops)
+          Stake Amount (XLM)
         </label>
         <input
           aria-invalid="false"
           data-testid="stake-amount-input"
           id="stake-amount"
-          max="10000000000000"
-          min="1"
-          placeholder="e.g. 10000000 (= 1 XLM)"
-          step="1"
-          type="number"
+          inputmode="decimal"
+          placeholder="e.g. 1.5 (converts to 15,000,000 stroops)"
+          type="text"
           value=""
         />
       </div>
@@ -946,6 +1205,92 @@ exports[`CreateMatch — snapshots > matches snapshot: default state (XLM / Lich
         Create Match
       </button>
     </form>
+    <section
+      aria-label="Responsible play"
+      class="responsible-play"
+      data-testid="responsible-play"
+    >
+      <h3>
+        Responsible play
+      </h3>
+      <p
+        class="field-hint"
+      >
+        These controls apply to this app in this browser only. They are not enforced by the contract.
+      </p>
+      <div
+        class="form-group"
+      >
+        <p
+          class="field-hint"
+        >
+          Take a break from wagering:
+        </p>
+        <div
+          aria-label="Self-exclusion period"
+          class="self-exclusion-periods"
+          role="group"
+        >
+          <button
+            class="btn"
+            data-testid="self-exclusion-24h"
+            type="button"
+          >
+            24 hours
+          </button>
+          <button
+            class="btn"
+            data-testid="self-exclusion-7d"
+            type="button"
+          >
+            7 days
+          </button>
+          <button
+            class="btn"
+            data-testid="self-exclusion-30d"
+            type="button"
+          >
+            30 days
+          </button>
+          <button
+            class="btn"
+            data-testid="self-exclusion-6m"
+            type="button"
+          >
+            6 months
+          </button>
+        </div>
+      </div>
+      <div
+        class="form-group"
+      >
+        <label
+          for="stake-limit"
+        >
+          Maximum stake per match
+        </label>
+        <p
+          class="field-hint"
+          data-testid="stake-limit-current"
+        >
+          No limit set.
+        </p>
+        <input
+          data-testid="stake-limit-input"
+          id="stake-limit"
+          inputmode="decimal"
+          type="text"
+          value=""
+        />
+        <button
+          class="btn"
+          data-testid="stake-limit-save"
+          type="button"
+        >
+          Set limit
+        </button>
+      </div>
+    </section>
   </div>
 </div>
 `;
@@ -1183,9 +1528,16 @@ exports[`MatchStatus — snapshots > matches snapshot: pending state 1`] = `
         class="deposit-status"
         data-testid="deposit-status"
       >
-        <span>
-          Player 1: 
-          ✓
+        <span
+          class="deposit-status-row"
+        >
+          <span
+            class="match-info-label"
+          >
+            Player 1:
+          </span>
+           
+          ○
            
           <span
             class="address-small"
@@ -1197,9 +1549,14 @@ exports[`MatchStatus — snapshots > matches snapshot: pending state 1`] = `
             )
           </span>
         </span>
-        <br />
-        <span>
-          Player 2:
+        <span
+          class="deposit-status-row"
+        >
+          <span
+            class="match-info-label"
+          >
+            Player 2:
+          </span>
            
           <span
             class="address-small"
@@ -1210,7 +1567,7 @@ exports[`MatchStatus — snapshots > matches snapshot: pending state 1`] = `
             2XYZ
             )
           </span>
-          ✓
+          ○
         </span>
       </div>
     </div>

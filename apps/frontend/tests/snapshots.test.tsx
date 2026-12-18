@@ -45,12 +45,14 @@ const VALID_ADDRESS = 'GAUXUJLYWYXK7UE22KXN5WJTP2MNOWVL4ZRDBJQ43WZB5HJP22JSYTRR'
 
 describe('MatchStatus — snapshots', () => {
   it('matches snapshot: no match ID (empty prompt)', () => {
-    const { container } = render(<MatchStatus matchId="" />);
+    const { container } = render(<MatchStatus matchId="" onFetchMatch={async () => null} />);
     expect(container).toMatchSnapshot();
   });
 
   it('matches snapshot: loading state (match ID provided, no fetch override)', () => {
-    const { container } = render(<MatchStatus matchId="123" />);
+    const { container } = render(
+      <MatchStatus matchId="123" onFetchMatch={() => new Promise(() => {})} />,
+    );
     expect(container).toMatchSnapshot();
   });
 
@@ -152,12 +154,11 @@ describe('CreateMatch — snapshots', () => {
     expect(container).toMatchSnapshot();
   });
 
-  it('matches snapshot: USDC token selected', () => {
-    const { container, getByTestId } = render(
+  it('hides USDC when no deployment is configured for the network', () => {
+    const { queryByTestId } = render(
       <CreateMatch contractId="test-contract" player1Address={VALID_ADDRESS} />,
     );
-    getByTestId('toggle-usdc').click();
-    expect(container).toMatchSnapshot();
+    expect(queryByTestId('toggle-usdc')).not.toBeInTheDocument();
   });
 
   it('matches snapshot: Chess.com platform selected', () => {
