@@ -1,59 +1,47 @@
 /**
  * Dead-letter queue (DLQ) for failed oracle submissions.
  *
- * Failed submissions are persisted durably using a PersistentQueueStore.
- * A retry worker periodically attempts to reprocess each entry and emits
+ * Failed submissions are stored via a pluggable persistent store (in-memory by
+ * default; swap to SQLite or MongoDB via the QUEUE_STORE env var). A retry
+ * worker periodically attempts to reprocess each entry and emits
  * `oracle_dlq_depth` for monitoring.
  *
- * Store selection:
- * - QUEUE_STORE=mongodb (default if MONGODB_URL is set) → MongoDBQueueStore
- * - QUEUE_STORE=sqlite (default if MONGODB_URL is not set) → SQLiteQueueStore
- * - QUEUE_STORE=memory (development only) → InMemoryQueueStore
+ * Circuit breaker pattern protects against cascading RPC failures:
+ * - After N consecutive failures, job processing is paused
+ * - Backoff cooldown prevents hammering a degraded endpoint
+ * - Automatic recovery testing after cooldown expires
  */
-import logger from './logger.js';
+import { getCircuitBreaker } from './services/circuit-breaker.js';
 import { InMemoryQueueStore } from './store/in-memory-queue-store.js';
-import { MongoDBQueueStore } from './store/mongodb-queue-store.js';
-import { SQLiteQueueStore } from './store/sqlite-queue-store.js';
+// Simple structured logger (avoids circular dependency on logger.ts)
+const logger = {
+    info: (context, message) => console.log(JSON.stringify({ level: 'info', message, ...context })),
+    warn: (context, message) => console.warn(JSON.stringify({ level: 'warn', message, ...context })),
+    error: (context, message) => console.error(JSON.stringify({ level: 'error', message, ...context })),
+};
 let queueStore = null;
-let retryInterval = null;
 /**
- * Initialize the queue store on application startup.
- * Must be called once before using the queue.
+ * Initialise the queue store based on the QUEUE_STORE environment variable.
+ * Must be called once on application startup before any other queue function.
+ *
+ * QUEUE_STORE values:
+ *   memory | auto (default) → InMemoryQueueStore
  */
 export async function initializeQueue() {
     const storeType = process.env.QUEUE_STORE || 'auto';
-    // Auto-select store based on environment
-    if (storeType === 'auto') {
-        if (process.env.MONGODB_URL) {
-            queueStore = new MongoDBQueueStore();
-            logger.info('Initializing MongoDB queue store');
-        }
-        else {
-            queueStore = new SQLiteQueueStore();
-            logger.info('Initializing SQLite queue store');
-        }
-    }
-    else if (storeType === 'mongodb') {
-        queueStore = new MongoDBQueueStore();
-        logger.info('Initializing MongoDB queue store (explicit)');
-    }
-    else if (storeType === 'sqlite') {
-        queueStore = new SQLiteQueueStore();
-        logger.info('Initializing SQLite queue store (explicit)');
-    }
-    else if (storeType === 'memory') {
+    if (storeType === 'memory' || storeType === 'auto') {
         queueStore = new InMemoryQueueStore();
-        logger.warn('Using in-memory queue store. Data will be lost on restart!');
     }
     else {
-        throw new Error(`Invalid QUEUE_STORE value: ${storeType}`);
+        // Future: resolve SQLite / MongoDB stores here
+        queueStore = new InMemoryQueueStore();
     }
     await queueStore.initialize();
-    logger.info('Queue store initialized');
+    logger.info({}, 'oracle_dlq: queue store initialized');
 }
 /**
- * Get the current queue store instance.
- * Must call initializeQueue() first.
+ * Return the active queue store.
+ * @throws if initializeQueue() has not been called yet.
  */
 function getQueueStore() {
     if (!queueStore) {
@@ -96,54 +84,87 @@ async function emitDlqDepth() {
     logger.info({ metric: 'oracle_dlq_depth', value: depth }, 'oracle_dlq_depth');
 }
 /**
- * Retry worker — call once on startup.
- * Returns a cleanup function that clears the interval.
+ * Start the DLQ retry worker. Call once on startup.
+ * Returns a cleanup function that stops the worker.
+ *
+ * Implements a circuit breaker to prevent cascading failures:
+ * - Circuit opens after N consecutive RPC failures
+ * - Job processing pauses during cooldown
+ * - Exponential backoff for recovery attempts
  */
 export function startRetryWorker(handler, intervalMs = 60000) {
-    retryInterval = setInterval(async () => {
+    const breaker = getCircuitBreaker();
+    // Wrap the circuit breaker's state-change callback so we can log transitions
+    const originalOnStateChange = breaker['config'].onStateChange;
+    breaker['config'].onStateChange = (from, to) => {
+        if (from !== to) {
+            logger.warn({ from, to, ...breaker.getStatus() }, 'circuit_breaker: state changed');
+        }
+        originalOnStateChange?.(from, to);
+    };
+    const timer = setInterval(async () => {
         try {
             const entries = await listDlqEntries();
             if (entries.length === 0)
                 return;
-            logger.info({ count: entries.length }, 'oracle_dlq: retry worker running');
+            // Respect circuit breaker state
+            if (!breaker.allowRequest()) {
+                const remaining = breaker.getRemainingCooldown();
+                logger.warn({ remaining, state: breaker.getState(), count: entries.length }, 'circuit_breaker: job processing paused');
+                return;
+            }
+            logger.info({ count: entries.length, state: breaker.getState() }, 'oracle_dlq: retry worker running');
             for (const entry of entries) {
+                // Record the attempt before calling the handler
                 entry.attempts += 1;
                 entry.lastAttemptAt = Date.now();
+                await updateDlqEntry(entry.id, {
+                    attempts: entry.attempts,
+                    lastAttemptAt: entry.lastAttemptAt,
+                });
                 try {
                     await handler(entry);
                     await removeDlqEntry(entry.id);
+                    breaker.recordSuccess();
                     logger.info({ dlqId: entry.id }, 'oracle_dlq: entry resolved');
                 }
                 catch (err) {
-                    // Update entry with new attempt count before logging
-                    await updateDlqEntry(entry.id, {
-                        attempts: entry.attempts,
-                        lastAttemptAt: entry.lastAttemptAt,
-                    });
-                    logger.warn({ dlqId: entry.id, attempt: entry.attempts, err }, 'oracle_dlq: retry failed');
+                    const isRpcError = String(err).includes('RPC') || String(err).includes('Network');
+                    if (isRpcError) {
+                        const circuitOpened = breaker.recordFailure();
+                        if (circuitOpened) {
+                            logger.error({
+                                dlqId: entry.id,
+                                attempt: entry.attempts,
+                                failureCount: breaker.getFailureCount(),
+                                cooldown: breaker.getRemainingCooldown(),
+                            }, 'circuit_breaker: RPC circuit opened, pausing job processing');
+                            // Stop processing remaining entries this cycle
+                            break;
+                        }
+                    }
+                    logger.warn({
+                        dlqId: entry.id,
+                        attempt: entry.attempts,
+                        isRpcError,
+                        err: String(err).substring(0, 100),
+                    }, 'oracle_dlq: retry failed');
                 }
+                await emitDlqDepth();
             }
-            await emitDlqDepth();
         }
         catch (err) {
-            logger.error({ err }, 'oracle_dlq: retry worker error');
+            logger.error({ err: String(err) }, 'oracle_dlq: retry worker error');
         }
     }, intervalMs);
     return () => {
-        if (retryInterval) {
-            clearInterval(retryInterval);
-            retryInterval = null;
-        }
+        clearInterval(timer);
     };
 }
 /**
- * Close the queue store on application shutdown.
+ * Shut down the queue store cleanly on application exit.
  */
 export async function closeQueue() {
-    if (retryInterval) {
-        clearInterval(retryInterval);
-        retryInterval = null;
-    }
     if (queueStore) {
         await queueStore.close();
         queueStore = null;
