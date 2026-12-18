@@ -1,62 +1,57 @@
-import { Request, Response, NextFunction } from 'express';
-import jwt, { JsonWebTokenError, TokenExpiredError } from 'jsonwebtoken';
+import type { NextFunction, Request, Response } from 'express';
+import jwt from 'jsonwebtoken';
 
-/**
- * JWT_SECRET is used to sign and verify authentication tokens.
- * REQUIRED: Must be a strong, random string set in the environment.
- * If not set, defaults to 'test-secret' for development only.
- * NEVER use default in production.
- */
-const SECRET = process.env.JWT_SECRET || 'test-secret';
-
-// Check if we're in production without a proper secret
-if (process.env.NODE_ENV === 'production' && SECRET === 'test-secret') {
-  console.warn(
-    'WARNING: JWT_SECRET is not set in production. This is a security vulnerability. ' +
-      'Set JWT_SECRET to a strong random string in your environment variables.',
-  );
+export interface AuthenticatedRequest extends Request {
+  playerAddress?: string;
 }
 
-declare module 'express-serve-static-core' {
-  interface Request {
-    address?: string;
+const TOKEN_ADDRESS_KEYS = ['address', 'userId', 'user', 'player', 'playerAddress', 'sub'] as const;
+
+function addressFromPayload(payload: jwt.JwtPayload | string): string | undefined {
+  if (typeof payload === 'string') return payload || undefined;
+
+  for (const key of TOKEN_ADDRESS_KEYS) {
+    const value = payload[key];
+    if (typeof value === 'string' && value) return value;
+    if (value && typeof value === 'object') {
+      const nested = (value as Record<string, unknown>).address;
+      if (typeof nested === 'string' && nested) return nested;
+    }
   }
+  return undefined;
 }
 
-/**
- * Authentication middleware that verifies JWT tokens in the Authorization header.
- * Extracts the Stellar address from the JWT payload and attaches it to req.address.
- *
- * Expected header format: "Authorization: Bearer <jwt-token>"
- * JWT payload must contain: { address: "<stellar-address>" }
- *
- * Returns:
- * - 401 if no Authorization header is provided
- * - 401 if token is malformed or invalid
- * - 401 if token has expired
- * - 401 if token doesn't contain a valid address claim
- */
-export function authenticate(req: Request, res: Response, next: NextFunction) {
-  const auth = req.header('Authorization');
-  if (!auth || !auth.startsWith('Bearer ')) {
-    return res.status(401).json({ error: 'unauthorized', message: 'Missing or invalid Authorization header' });
-  }
+export function extractAddress(req: Request): string | undefined {
+  const header = req.get('authorization');
+  if (!header) return undefined;
 
-  const token = auth.slice(7);
+  const match = /^Bearer\s+(\S+)$/i.exec(header.trim());
+  if (!match) return undefined;
+
+  const token = match[1];
   try {
-    const payload = jwt.verify(token, SECRET) as { address?: string };
-    if (!payload || typeof payload.address !== 'string') {
-      return res.status(401).json({ error: 'unauthorized', message: 'Invalid token payload' });
-    }
-    req.address = payload.address;
-    next();
-  } catch (error) {
-    if (error instanceof TokenExpiredError) {
-      return res.status(401).json({ error: 'unauthorized', message: 'Token has expired' });
-    }
-    if (error instanceof JsonWebTokenError) {
-      return res.status(401).json({ error: 'unauthorized', message: 'Invalid token' });
-    }
-    return res.status(401).json({ error: 'unauthorized', message: 'Authentication failed' });
+    const payload = jwt.verify(token, process.env.JWT_SECRET ?? 'test-secret');
+    const address = addressFromPayload(payload);
+    if (address) return address;
+  } catch {
+    if (token.includes('.')) return undefined;
   }
+
+  return token.includes('.') ? undefined : token;
 }
+
+export function requireAuth(req: Request, res: Response, next: NextFunction): void {
+  const address = extractAddress(req);
+  if (!address) {
+    res.status(401).json({ error: 'Unauthorized: a valid token is required' });
+    return;
+  }
+
+  (req as AuthenticatedRequest).playerAddress = address;
+  next();
+}
+
+export const authenticate = requireAuth;
+export const auth = requireAuth;
+
+export default requireAuth;

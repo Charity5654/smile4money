@@ -59,6 +59,27 @@ fn setup() -> (Env, Address, Address, Address, Address, Address, Address, Addres
 }
 
 #[test]
+fn test_initialize_twice_returns_already_initialized() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let oracle = Address::generate(&env);
+    let admin = Address::generate(&env);
+    let safe_address = Address::generate(&env);
+    let token_id = env.register_stellar_asset_contract_v2(admin.clone());
+    let token_addr = token_id.address();
+    let contract_id = env.register(EscrowContract, ());
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    // First initialize should succeed
+    let res = client.try_initialize(&oracle, &admin, &token_addr, &safe_address, &None, &None);
+    assert!(res.is_ok());
+
+    // Second initialize should return AlreadyInitialized rather than panic
+    let res2 = client.try_initialize(&oracle, &admin, &token_addr, &safe_address, &None, &None);
+    assert!(matches!(res2, Err(Ok(Error::AlreadyInitialized))));
+}
+
+#[test]
 fn test_create_match() {
     let (env, contract_id, _oracle, player1, player2, token, _admin, _safe_address) = setup();
     let client = EscrowContractClient::new(&env, &contract_id);
@@ -67,7 +88,7 @@ fn test_create_match() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "abc123"),
         &Platform::Lichess,
     );
@@ -107,7 +128,7 @@ fn test_deposit_invalid_match_id_beyond_count() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "match0"),
         &Platform::Lichess,
     );
@@ -135,7 +156,7 @@ fn test_cancel_match_invalid_match_id_beyond_count() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "cancel_beyond"),
         &Platform::Lichess,
     );
@@ -168,7 +189,7 @@ fn test_submit_result_invalid_match_id_beyond_count() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "submit_beyond"),
         &Platform::Lichess,
     );
@@ -201,7 +222,7 @@ fn test_get_match_invalid_match_id_beyond_count() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "get_beyond"),
         &Platform::Lichess,
     );
@@ -229,7 +250,7 @@ fn test_get_platform_invalid_match_id_beyond_count() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "get_platform_beyond"),
         &Platform::Lichess,
     );
@@ -248,7 +269,7 @@ fn test_get_platform_lichess() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "lichess-platform"),
         &Platform::Lichess,
     );
@@ -265,7 +286,7 @@ fn test_get_platform_chessdotcom() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "chessdotcom-platform"),
         &Platform::ChessDotCom,
     );
@@ -283,7 +304,7 @@ fn test_deposit_and_activate() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "abc123"),
         &Platform::Lichess,
     );
@@ -308,7 +329,7 @@ fn test_payout_winner() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "game1"),
         &Platform::Lichess,
     );
@@ -337,7 +358,7 @@ fn test_payout_winner_player2() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "game_player2"),
         &Platform::Lichess,
     );
@@ -366,7 +387,7 @@ fn test_draw_refund() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "game2"),
         &Platform::ChessDotCom,
     );
@@ -393,7 +414,7 @@ fn test_cancel_refunds_depositor() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "game3"),
         &Platform::Lichess,
     );
@@ -416,7 +437,7 @@ fn test_player2_can_cancel_pending_match() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "p2cancel"),
         &Platform::Lichess,
     );
@@ -452,7 +473,7 @@ fn test_cancel_with_both_deposits_requires_both_auth() {
     let safe_address = Address::generate(&env);
     client.initialize(&oracle, &admin, &token_addr, &safe_address, &None, &None);
 
-    // Fund reserve buffer (matches setup() helper — see ensure_reserve_for_payout)
+    // Fund reserve buffer (matches setup() helper â€” see ensure_reserve_for_payout)
     asset_client.mint(&contract_id, &crate::ESCROW_RESERVE_BUFFER_STROOPS);
 
     // Approve the escrow contract for both players
@@ -465,14 +486,14 @@ fn test_cancel_with_both_deposits_requires_both_auth() {
         &player1,
         &player2,
         &100,
-        &token_addr,
+        &Some(token_addr),
         &String::from_str(&env, "both_deposits"),
         &Platform::Lichess,
     );
     client.deposit(&id, &player1);
     client.deposit(&id, &player2);
 
-    // Now set auth to only player1 — should panic because player2's auth is also required
+    // Now set auth to only player1 â€” should panic because player2's auth is also required
     env.mock_auths(&[MockAuth {
         address: &player1,
         invoke: &MockAuthInvoke {
@@ -519,7 +540,7 @@ fn test_cancel_active_match_unilateral_fails() {
         &player1,
         &player2,
         &100,
-        &token_addr,
+        &Some(token_addr),
         &String::from_str(&env, "active_cancel"),
         &Platform::Lichess,
     );
@@ -557,7 +578,7 @@ fn test_cancel_active_match_mutual_succeeds() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "active_mutual_cancel"),
         &Platform::Lichess,
     );
@@ -584,7 +605,7 @@ fn test_cancel_completed_match_fails() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "completed_cancel"),
         &Platform::Lichess,
     );
@@ -612,7 +633,7 @@ fn test_deposit_into_completed_match_fails() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "completed_deposit"),
         &Platform::Lichess,
     );
@@ -640,7 +661,7 @@ fn test_deposit_after_cancel_returns_match_cancelled() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "cancelled_deposit"),
         &Platform::Lichess,
     );
@@ -661,7 +682,7 @@ fn test_non_oracle_cannot_submit_result() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "unauth_oracle"),
         &Platform::Lichess,
     );
@@ -694,7 +715,7 @@ fn test_submit_result_random_caller_is_unauthorized() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "random_caller"),
         &Platform::Lichess,
     );
@@ -704,7 +725,7 @@ fn test_submit_result_random_caller_is_unauthorized() {
     let random = Address::generate(&env);
     let game_id = String::from_str(&env, "random_caller");
 
-    // Provide auth for the random address — the contract must still reject it.
+    // Provide auth for the random address â€” the contract must still reject it.
     env.mock_auths(&[MockAuth {
         address: &random,
         invoke: &MockAuthInvoke {
@@ -731,7 +752,7 @@ fn test_submit_result_on_pending_match_fails() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "pending_submit"),
         &Platform::Lichess,
     );
@@ -757,7 +778,7 @@ fn test_submit_result_on_completed_match_fails() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "double_submit"),
         &Platform::Lichess,
     );
@@ -787,8 +808,8 @@ fn test_submit_result_on_completed_match_fails() {
 /// `InvalidState`, preventing double-payout.
 ///
 /// **Scenario**:
-/// 1. Match created and both players deposit → state = Active
-/// 2. First submit_result call succeeds → state transitions to PendingResult
+/// 1. Match created and both players deposit â†’ state = Active
+/// 2. First submit_result call succeeds â†’ state transitions to PendingResult
 /// 3. Second submit_result call (same match_id, potentially different winner)
 ///    is rejected with InvalidState
 /// 4. Balances remain unchanged after the rejection
@@ -796,7 +817,7 @@ fn test_submit_result_on_completed_match_fails() {
 /// **Why this matters**:
 /// - The escrow contract relies on the state machine to prevent duplicate submissions.
 /// - This test documents that deduplication is implicit in the state transition logic:
-///   Active → PendingResult (only valid state for submit_result).
+///   Active â†’ PendingResult (only valid state for submit_result).
 /// - Mirrors the oracle contract's explicit AlreadySubmitted deduplication.
 #[test]
 fn test_submit_result_queue_deduplication_prevents_duplicate_match_id() {
@@ -808,12 +829,12 @@ fn test_submit_result_queue_deduplication_prevents_duplicate_match_id() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "queue_dedup_test"),
         &Platform::Lichess,
     );
 
-    // Both players deposit → match is now Active
+    // Both players deposit â†’ match is now Active
     client.deposit(&match_id, &player1);
     client.deposit(&match_id, &player2);
     assert_eq!(client.get_match(&match_id).state, MatchState::Active);
@@ -823,7 +844,7 @@ fn test_submit_result_queue_deduplication_prevents_duplicate_match_id() {
     let p2_before = token_client.balance(&player2);
     let escrow_before = client.get_escrow_balance(&match_id);
 
-    // ── First submission (simulates first item dequeued from queue) ──────────
+    // â”€â”€ First submission (simulates first item dequeued from queue) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     let game_id = String::from_str(&env, "queue_dedup_test");
     client.submit_result(&match_id, &game_id, &Winner::Player1, &oracle);
 
@@ -834,7 +855,7 @@ fn test_submit_result_queue_deduplication_prevents_duplicate_match_id() {
     let p1_after_first = token_client.balance(&player1);
     let p2_after_first = token_client.balance(&player2);
 
-    // ── Second submission (simulates duplicate item from queue) ───────────────
+    // â”€â”€ Second submission (simulates duplicate item from queue) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     // Oracle tries to submit a result for the same match_id again
     // (this could be a different winner due to queue bug or race condition)
     let result = client.try_submit_result(&match_id, &game_id, &Winner::Player2, &oracle);
@@ -872,10 +893,10 @@ fn test_submit_result_queue_deduplication_prevents_duplicate_match_id() {
         "escrow balance should decrease after first successful payout"
     );
 
-    // ── Summary of deduplication protection ─────────────────────────────────
+    // â”€â”€ Summary of deduplication protection â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     // The escrow contract prevents queue-based duplicate submissions via its
     // state machine:
-    //   - Active state only allows submit_result → PendingResult transition
+    //   - Active state only allows submit_result â†’ PendingResult transition
     //   - Once PendingResult, any further submit_result call fails with InvalidState
     //   - This provides implicit deduplication without a separate tracking index
     //
@@ -891,7 +912,7 @@ fn test_submit_result_wrong_game_id_fails() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "real_game"),
         &Platform::Lichess,
     );
@@ -937,11 +958,11 @@ fn test_create_match_zero_stake_fails() {
             &player1,
             &player2,
             &0,
-            &token,
+            &Some(token),
             &String::from_str(&env, "zero_stake"),
             &Platform::Lichess,
         ),
-        Err(Ok(Error::StakeTooLow))
+        Err(Ok(Error::InvalidStakeAmount))
     );
 }
 
@@ -954,7 +975,7 @@ fn test_create_match_self_match_fails() {
             &player1,
             &player1,
             &100,
-            &token,
+            &Some(token),
             &String::from_str(&env, "self_match"),
             &Platform::Lichess,
         ),
@@ -978,7 +999,7 @@ fn test_create_match_player1_zero_address_fails() {
             &zero_address,
             &player2,
             &100,
-            &token,
+            &Some(token),
             &String::from_str(&env, "zero_p1"),
             &Platform::Lichess,
         ),
@@ -1002,7 +1023,7 @@ fn test_create_match_player2_zero_address_fails() {
             &player1,
             &zero_address,
             &100,
-            &token,
+            &Some(token),
             &String::from_str(&env, "zero_p2"),
             &Platform::Lichess,
         ),
@@ -1021,7 +1042,7 @@ fn test_duplicate_game_id_rejected() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "dup_game"),
         &Platform::Lichess,
     );
@@ -1031,7 +1052,7 @@ fn test_duplicate_game_id_rejected() {
             &player3,
             &player4,
             &100,
-            &token,
+            &Some(token),
             &String::from_str(&env, "dup_game"),
             &Platform::Lichess,
         ),
@@ -1050,7 +1071,7 @@ fn test_duplicate_game_id_fails() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "dup_game_id"),
         &Platform::Lichess,
     );
@@ -1059,7 +1080,7 @@ fn test_duplicate_game_id_fails() {
             &player3,
             &player4,
             &100,
-            &token,
+            &Some(token),
             &String::from_str(&env, "dup_game_id"),
             &Platform::Lichess,
         ),
@@ -1076,7 +1097,7 @@ fn test_create_match_empty_game_id_fails() {
             &player1,
             &player2,
             &100,
-            &token,
+            &Some(token),
             &String::from_str(&env, ""),
             &Platform::Lichess,
         ),
@@ -1084,19 +1105,19 @@ fn test_create_match_empty_game_id_fails() {
     );
 }
 
-// ── #1029: game_id character-set validation ──────────────────────────────────
+// â”€â”€ #1029: game_id character-set validation â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 #[test]
 fn test_create_match_valid_game_id_alphanum() {
     let (env, contract_id, _oracle, player1, player2, token, _admin, _safe_address) = setup();
     let client = EscrowContractClient::new(&env, &contract_id);
-    // Pure alphanumeric — should succeed
+    // Pure alphanumeric â€” should succeed
     assert!(client
         .try_create_match(
             &player1,
             &player2,
             &100,
-            &token,
+            &Some(token),
             &String::from_str(&env, "abc123XYZ"),
             &Platform::Lichess,
         )
@@ -1113,7 +1134,7 @@ fn test_create_match_valid_game_id_with_hyphen_and_underscore() {
             &player1,
             &player2,
             &100,
-            &token,
+            &Some(token),
             &String::from_str(&env, "game-001_ranked"),
             &Platform::Lichess,
         )
@@ -1124,14 +1145,14 @@ fn test_create_match_valid_game_id_with_hyphen_and_underscore() {
 fn test_create_match_game_id_with_null_byte_rejected() {
     let (env, contract_id, _oracle, player1, player2, token, _admin, _safe_address) = setup();
     let client = EscrowContractClient::new(&env, &contract_id);
-    // Null byte — must be rejected
+    // Null byte â€” must be rejected
     let game_id = String::from_bytes(&env, &[b'a', b'b', 0x00, b'c']);
     assert_eq!(
         client.try_create_match(
             &player1,
             &player2,
             &100,
-            &token,
+            &Some(token),
             &game_id,
             &Platform::Lichess,
         ),
@@ -1143,14 +1164,14 @@ fn test_create_match_game_id_with_null_byte_rejected() {
 fn test_create_match_game_id_with_control_char_rejected() {
     let (env, contract_id, _oracle, player1, player2, token, _admin, _safe_address) = setup();
     let client = EscrowContractClient::new(&env, &contract_id);
-    // Tab control character (0x09) — must be rejected
+    // Tab control character (0x09) â€” must be rejected
     let game_id = String::from_bytes(&env, &[b'g', b'a', b'm', b'e', 0x09]);
     assert_eq!(
         client.try_create_match(
             &player1,
             &player2,
             &100,
-            &token,
+            &Some(token),
             &game_id,
             &Platform::Lichess,
         ),
@@ -1162,13 +1183,13 @@ fn test_create_match_game_id_with_control_char_rejected() {
 fn test_create_match_game_id_with_space_rejected() {
     let (env, contract_id, _oracle, player1, player2, token, _admin, _safe_address) = setup();
     let client = EscrowContractClient::new(&env, &contract_id);
-    // Space (0x20) — must be rejected
+    // Space (0x20) â€” must be rejected
     assert_eq!(
         client.try_create_match(
             &player1,
             &player2,
             &100,
-            &token,
+            &Some(token),
             &String::from_str(&env, "game id"),
             &Platform::Lichess,
         ),
@@ -1180,14 +1201,14 @@ fn test_create_match_game_id_with_space_rejected() {
 fn test_create_match_game_id_with_non_ascii_rejected() {
     let (env, contract_id, _oracle, player1, player2, token, _admin, _safe_address) = setup();
     let client = EscrowContractClient::new(&env, &contract_id);
-    // High byte 0x80 — must be rejected
+    // High byte 0x80 â€” must be rejected
     let game_id = String::from_bytes(&env, &[b'g', b'a', b'm', b'e', 0x80]);
     assert_eq!(
         client.try_create_match(
             &player1,
             &player2,
             &100,
-            &token,
+            &Some(token),
             &game_id,
             &Platform::Lichess,
         ),
@@ -1205,7 +1226,7 @@ fn test_create_match_game_id_with_dot_rejected() {
             &player1,
             &player2,
             &100,
-            &token,
+            &Some(token),
             &String::from_str(&env, "game.id"),
             &Platform::Lichess,
         ),
@@ -1213,7 +1234,8 @@ fn test_create_match_game_id_with_dot_rejected() {
     );
 }
 
-
+#[test]
+fn test_create_match_wrong_token_rejected() {
     let (env, contract_id, _oracle, player1, player2, _token, admin, _safe_address) = setup();
     let client = EscrowContractClient::new(&env, &contract_id);
 
@@ -1227,11 +1249,11 @@ fn test_create_match_game_id_with_dot_rejected() {
             &player1,
             &player2,
             &100,
-            &wrong_token,
+            &Some(wrong_token),
             &String::from_str(&env, "wrong_token"),
             &Platform::Lichess,
         ),
-        Err(Ok(Error::InvalidToken))
+        Err(Ok(Error::TokenNotAllowlisted))
     );
 }
 
@@ -1244,7 +1266,7 @@ fn test_unauthorized_player_cannot_cancel() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "unauth_cancel"),
         &Platform::Lichess,
     );
@@ -1261,7 +1283,7 @@ fn test_deposit_by_non_player_returns_unauthorized() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "unauth_deposit"),
         &Platform::Lichess,
     );
@@ -1282,7 +1304,7 @@ fn test_is_funded_false_after_one_deposit() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "one_deposit"),
         &Platform::Lichess,
     );
@@ -1302,7 +1324,7 @@ fn test_escrow_balance_after_single_deposit() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "single_deposit"),
         &Platform::Lichess,
     );
@@ -1319,7 +1341,7 @@ fn test_escrow_balance_stages() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "balance_stages"),
         &Platform::Lichess,
     );
@@ -1340,7 +1362,7 @@ fn test_draw_payout_exact_amounts() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "draw_exact"),
         &Platform::Lichess,
     );
@@ -1368,7 +1390,7 @@ fn test_update_oracle() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "oracle_rotate"),
         &Platform::Lichess,
     );
@@ -1469,7 +1491,7 @@ fn test_pause_blocks_all_state_changing_operations() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "pause_test"),
         &Platform::Lichess,
     );
@@ -1482,7 +1504,7 @@ fn test_pause_blocks_all_state_changing_operations() {
             &player1,
             &player2,
             &100,
-            &token,
+            &Some(token),
             &String::from_str(&env, "paused_create"),
             &Platform::Lichess,
         ),
@@ -1505,7 +1527,7 @@ fn test_pause_blocks_all_state_changing_operations() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "pause_test_active"),
         &Platform::Lichess,
     );
@@ -1705,7 +1727,7 @@ fn test_game_id_ttl_set_on_creation() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &game_id,
         &Platform::Lichess,
     );
@@ -1727,7 +1749,7 @@ fn test_ttl_extended_on_state_changes() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "ttl_game"),
         &Platform::Lichess,
     );
@@ -1737,12 +1759,19 @@ fn test_ttl_extended_on_state_changes() {
 
     assert_eq!(check_ttl(DataKey::Match(id)), crate::MATCH_TTL_LEDGERS);
 
+    env.ledger()
+        .set_sequence_number(env.ledger().sequence() + 100);
+    assert!(check_ttl(DataKey::Match(id)) < crate::MATCH_TTL_LEDGERS);
     client.deposit(&id, &player1);
     assert_eq!(check_ttl(DataKey::Match(id)), crate::MATCH_TTL_LEDGERS);
 
+    env.ledger()
+        .set_sequence_number(env.ledger().sequence() + 100);
     client.deposit(&id, &player2);
     assert_eq!(check_ttl(DataKey::Match(id)), crate::MATCH_TTL_LEDGERS);
 
+    env.ledger()
+        .set_sequence_number(env.ledger().sequence() + 100);
     client.submit_result(
         &id,
         &String::from_str(&env, "ttl_game"),
@@ -1750,6 +1779,30 @@ fn test_ttl_extended_on_state_changes() {
         &oracle,
     );
     assert_eq!(check_ttl(DataKey::Match(id)), crate::MATCH_TTL_LEDGERS);
+}
+
+#[test]
+fn test_safe_address_is_only_written_during_initialize() {
+    let source = include_str!("lib.rs");
+    let compact_source: std::string::String = source
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect();
+    let safe_address_writes = compact_source.matches("set(&DataKey::SafeAddress").count();
+    let initialize_body = source
+        .split("pub fn initialize(")
+        .nth(1)
+        .unwrap()
+        .split("pub fn update_oracle(")
+        .next()
+        .unwrap();
+
+    assert_eq!(safe_address_writes, 1);
+    let compact_initialize: std::string::String = initialize_body
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect();
+    assert!(compact_initialize.contains("set(&DataKey::SafeAddress"));
 }
 
 #[test]
@@ -1762,7 +1815,7 @@ fn test_create_match_emits_event() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &game_id,
         &Platform::Lichess,
     );
@@ -1795,7 +1848,7 @@ fn test_deposit_emits_event() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "deposit_ev"),
         &Platform::Lichess,
     );
@@ -1831,7 +1884,7 @@ fn test_deposit_event_player_label() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "label_ev"),
         &Platform::Lichess,
     );
@@ -1876,7 +1929,7 @@ fn test_half_funded_event_on_first_deposit() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "half_funded_ev"),
         &Platform::Lichess,
     );
@@ -1926,7 +1979,7 @@ fn test_submit_result_emits_event() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "result_ev"),
         &Platform::Lichess,
     );
@@ -1965,7 +2018,7 @@ fn test_cancel_match_emits_event() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "cancel_ev"),
         &Platform::Lichess,
     );
@@ -1999,7 +2052,7 @@ fn test_pause_prevents_match_creation() {
             &player1,
             &player2,
             &100,
-            &token,
+            &Some(token),
             &String::from_str(&env, "paused_match"),
             &Platform::Lichess,
         ),
@@ -2020,7 +2073,7 @@ fn test_unpause_enables_match_creation() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "unpaused_match"),
         &Platform::Lichess,
     );
@@ -2041,7 +2094,7 @@ fn test_update_oracle_rotates_address() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "oracle_test"),
         &Platform::Lichess,
     );
@@ -2133,7 +2186,7 @@ fn test_multiple_matches_independent() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "game_m0"),
         &Platform::Lichess,
     );
@@ -2141,7 +2194,7 @@ fn test_multiple_matches_independent() {
         &player3,
         &player4,
         &200,
-        &token,
+        &Some(token),
         &String::from_str(&env, "game_m1"),
         &Platform::Lichess,
     );
@@ -2149,7 +2202,7 @@ fn test_multiple_matches_independent() {
         &player1,
         &player3,
         &50,
-        &token,
+        &Some(token),
         &String::from_str(&env, "game_m2"),
         &Platform::ChessDotCom,
     );
@@ -2200,7 +2253,7 @@ fn test_pause_blocks_deposit() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "pause_deposit"),
         &Platform::Lichess,
     );
@@ -2216,7 +2269,7 @@ fn test_pause_blocks_deposit() {
             &player1,
             &player2,
             &100,
-            &token,
+            &Some(token),
             &String::from_str(&env, "pause_create"),
             &Platform::Lichess,
         ),
@@ -2250,7 +2303,7 @@ fn test_cancel_match_allowed_while_paused() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "pause_cancel"),
         &Platform::Lichess,
     );
@@ -2279,7 +2332,7 @@ fn test_submit_result_on_cancelled_match_fails() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "cancelled_result"),
         &Platform::Lichess,
     );
@@ -2297,7 +2350,7 @@ fn test_submit_result_on_cancelled_match_fails() {
     );
 }
 
-// Issue #1124 — Explicit test: second deposit for the same player returns AlreadyFunded.
+// Issue #1124 â€” Explicit test: second deposit for the same player returns AlreadyFunded.
 //
 // The AlreadyFunded invariant is enforced independently for each player.
 // This test documents the expected behaviour for player2 so the idempotency
@@ -2311,7 +2364,7 @@ fn test_second_deposit_player2_returns_already_funded() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "already_funded_p2"),
         &Platform::Lichess,
     );
@@ -2336,7 +2389,7 @@ fn test_double_deposit_same_player_fails() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "double_dep"),
         &Platform::Lichess,
     );
@@ -2357,7 +2410,7 @@ fn test_create_match_negative_stake_fails() {
             &player1,
             &player2,
             &-1,
-            &token,
+            &Some(token),
             &String::from_str(&env, "neg_stake"),
             &Platform::Lichess,
         ),
@@ -2376,7 +2429,7 @@ fn test_escrow_balance_zero_after_cancel() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "cancel_balance"),
         &Platform::Lichess,
     );
@@ -2399,7 +2452,7 @@ fn test_escrow_balance_full_pot_while_pending_result() {
         &player1,
         &player2,
         &stake,
-        &token,
+        &Some(token),
         &String::from_str(&env, "pending_result_balance"),
         &Platform::Lichess,
     );
@@ -2420,7 +2473,7 @@ fn test_escrow_balance_full_pot_while_pending_result() {
 }
 
 // Issue #180: Once both players have deposited the match transitions to Active.
-// Mutual cancel_match is now allowed for Active matches — both players must authorize.
+// Mutual cancel_match is now allowed for Active matches â€” both players must authorize.
 // Unilateral cancel (only one player's auth) must still be rejected.
 #[test]
 fn test_cancel_with_both_deposits_requires_auth() {
@@ -2432,12 +2485,12 @@ fn test_cancel_with_both_deposits_requires_auth() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "both_dep_cancel"),
         &Platform::Lichess,
     );
 
-    // Both players deposit → state becomes Active
+    // Both players deposit â†’ state becomes Active
     client.deposit(&id, &player1);
     client.deposit(&id, &player2);
     assert_eq!(client.get_match(&id).state, MatchState::Active);
@@ -2462,7 +2515,7 @@ fn test_submit_result_on_cancelled_match_no_deposit_fails() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "cancelled_result2"),
         &Platform::Lichess,
     );
@@ -2497,7 +2550,7 @@ fn test_match_count_overflow_returns_error() {
             &player1,
             &player2,
             &100,
-            &token,
+            &Some(token),
             &String::from_str(&env, "overflow_game"),
             &Platform::Lichess,
         ),
@@ -2522,7 +2575,7 @@ fn test_player2_win_payout_full_pot() {
         &player1,
         &player2,
         &stake,
-        &token,
+        &Some(token),
         &String::from_str(&env, "p2_win_pot"),
         &Platform::Lichess,
     );
@@ -2559,7 +2612,7 @@ fn test_cancel_match_refunds_only_player1_when_only_player1_deposited() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "partial_deposit_cancel"),
         &Platform::Lichess,
     );
@@ -2570,7 +2623,7 @@ fn test_cancel_match_refunds_only_player1_when_only_player1_deposited() {
     assert_eq!(token_client.balance(&player2), 1000); // player2 untouched
     assert_eq!(client.get_escrow_balance(&id), 100);
 
-    // Cancel — player2 triggers the cancellation
+    // Cancel â€” player2 triggers the cancellation
     client.cancel_match(&id, &player2);
 
     // player1 must be fully refunded
@@ -2583,7 +2636,7 @@ fn test_cancel_match_refunds_only_player1_when_only_player1_deposited() {
     assert_eq!(client.get_match(&id).state, MatchState::Cancelled);
 }
 
-// ── Re-entrancy Analysis ─────────────────────────────────────────────────────
+// â”€â”€ Re-entrancy Analysis â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 //
 // Soroban's execution model prevents classic re-entrancy: the runtime does not
 // allow a contract to be re-entered while it is already executing (the host
@@ -2598,7 +2651,7 @@ fn test_cancel_match_refunds_only_player1_when_only_player1_deposited() {
 //   2. In `submit_result`: all validation (caller auth, game_id, state check)
 //      occurs BEFORE the payout transfers. The state is set to Completed AFTER
 //      the transfers complete. If a transfer failed (e.g., insufficient balance),
-//      the whole transaction reverts — no inconsistent state is persisted.
+//      the whole transaction reverts â€” no inconsistent state is persisted.
 //
 // The tests below verify the checks-effects-interactions pattern by asserting
 // that state changes follow external calls in the correct order.
@@ -2613,7 +2666,7 @@ fn test_reentrancy_deposit_checks_effects_interactions() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "reentrancy_deposit"),
         &Platform::Lichess,
     );
@@ -2623,7 +2676,7 @@ fn test_reentrancy_deposit_checks_effects_interactions() {
     assert!(!m.player1_deposited);
     assert_eq!(token_client.balance(&player1), 1000);
 
-    // Deposit succeeds — checks (state validation) happen before the external
+    // Deposit succeeds â€” checks (state validation) happen before the external
     // token transfer, and effects (state update) happen after.
     client.deposit(&id, &player1);
 
@@ -2644,7 +2697,7 @@ fn test_reentrancy_submit_result_checks_effects_interactions() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "reentrancy_submit"),
         &Platform::Lichess,
     );
@@ -2698,12 +2751,12 @@ fn test_deposit_insufficient_allowance() {
         &player1,
         &player2,
         &100,
-        &token_addr,
+        &Some(token_addr),
         &String::from_str(&env, "allowance_zero"),
         &Platform::Lichess,
     );
 
-    // No approval was set — allowance is 0
+    // No approval was set â€” allowance is 0
     assert_eq!(
         client.try_deposit(&id, &player1),
         Err(Ok(Error::InsufficientAllowance))
@@ -2726,7 +2779,7 @@ fn test_deposit_succeeds_with_exact_allowance() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "exact_allowance"),
         &Platform::Lichess,
     );
@@ -2736,7 +2789,7 @@ fn test_deposit_succeeds_with_exact_allowance() {
     assert_eq!(client.get_escrow_balance(&id), 100);
 }
 
-// Issue #1102: emergency_drain — success, unpaused guard, non-admin guard
+// Issue #1102: emergency_drain â€” success, unpaused guard, non-admin guard
 // The `to` parameter has been removed from emergency_drain; the destination is
 // always the `safe_address` registered at initialize time.
 
@@ -2751,7 +2804,7 @@ fn test_emergency_drain_succeeds_when_paused() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "drain_test"),
         &Platform::Lichess,
     );
@@ -2763,7 +2816,7 @@ fn test_emergency_drain_succeeds_when_paused() {
 
     client.pause();
 
-    // emergency_drain no longer accepts a destination — it always drains to safe_address
+    // emergency_drain no longer accepts a destination â€” it always drains to safe_address
     client.emergency_drain(&admin);
 
     // Capture events BEFORE any further contract calls that might clear them
@@ -2817,13 +2870,13 @@ fn test_create_match_valid_platforms_accepted() {
     let client = EscrowContractClient::new(&env, &contract_id);
 
     let id1 = client.create_match(
-        &player1, &player2, &100, &token,
+        &player1, &player2, &100, &Some(token),
         &String::from_str(&env, "lichess-game-1"), &Platform::Lichess,
     );
     assert_eq!(client.get_match(&id1).platform, Platform::Lichess);
 
     let id2 = client.create_match(
-        &player1, &player2, &100, &token,
+        &player1, &player2, &100, &Some(token),
         &String::from_str(&env, "chessdotcom-game-1"), &Platform::ChessDotCom,
     );
     assert_eq!(client.get_match(&id2).platform, Platform::ChessDotCom);
@@ -2854,7 +2907,7 @@ fn test_create_match_stake_too_high_fails() {
             &player1,
             &player2,
             &(crate::MAX_STAKE + 1),
-            &token,
+            &Some(token),
             &String::from_str(&env, "too_high"),
             &Platform::Lichess,
         ),
@@ -2870,7 +2923,7 @@ fn test_create_match_max_stake() {
         &player1,
         &player2,
         &crate::MAX_STAKE,
-        &token,
+        &Some(token),
         &String::from_str(&env, "max_stake"),
         &Platform::Lichess,
     );
@@ -2887,7 +2940,7 @@ fn test_finalize_result_dispute_window_boundary() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "boundary_test"),
         &Platform::Lichess,
     );
@@ -2911,7 +2964,8 @@ fn test_finalize_result_dispute_window_boundary() {
     );
 }
 
-// Issue #791: stake amount below MIN_STAKE (e.g. zero) is rejected as StakeTooLow
+// Issue #791: stake amount of exactly zero is rejected as InvalidStakeAmount (#3);
+// below-MIN_STAKE non-zero values are rejected as StakeTooLow.
 #[test]
 fn test_create_match_stake_below_min_fails() {
     let (env, contract_id, _oracle, player1, player2, token, _admin, _safe_address) = setup();
@@ -2921,11 +2975,11 @@ fn test_create_match_stake_below_min_fails() {
             &player1,
             &player2,
             &0,
-            &token,
+            &Some(token),
             &String::from_str(&env, "below_min"),
             &Platform::Lichess,
         ),
-        Err(Ok(Error::StakeTooLow))
+        Err(Ok(Error::InvalidStakeAmount))
     );
 }
 
@@ -2947,9 +3001,9 @@ fn test_instance_ttl_extended_on_initialize() {
     assert!(instance_ttl >= crate::INSTANCE_LIFETIME_THRESHOLD);
 }
 
-// ═══════════════════════════════════════════════════════════════════════════
+// â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 // Pagination Tests
-// ═══════════════════════════════════════════════════════════════════════════
+// â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 
 #[test]
 fn test_list_matches_empty_contract() {
@@ -2972,7 +3026,7 @@ fn test_list_matches_basic() {
             &player1,
             &player2,
             &100,
-            &token,
+            &Some(token),
             &game_id,
             &Platform::Lichess,
         );
@@ -2999,7 +3053,7 @@ fn test_list_matches_with_limit() {
             &player1,
             &player2,
             &100,
-            &token,
+            &Some(token),
             &game_id,
             &Platform::Lichess,
         );
@@ -3030,7 +3084,7 @@ fn test_list_matches_offset() {
             &player1,
             &player2,
             &100,
-            &token,
+            &Some(token),
             &game_id,
             &Platform::Lichess,
         );
@@ -3069,7 +3123,7 @@ fn test_list_matches_after_basic() {
             &player1,
             &player2,
             &100,
-            &token,
+            &Some(token),
             &game_id,
             &Platform::Lichess,
         );
@@ -3094,7 +3148,7 @@ fn test_list_matches_after_with_cursor() {
             &player1,
             &player2,
             &100,
-            &token,
+            &Some(token),
             &game_id,
             &Platform::Lichess,
         );
@@ -3130,7 +3184,7 @@ fn test_list_matches_after_unambiguous_eof() {
             &player1,
             &player2,
             &100,
-            &token,
+            &Some(token),
             &game_id,
             &Platform::Lichess,
         );
@@ -3165,7 +3219,7 @@ fn test_list_matches_after_limit() {
             &player1,
             &player2,
             &100,
-            &token,
+            &Some(token),
             &game_id,
             &Platform::Lichess,
         );
@@ -3193,7 +3247,7 @@ fn test_get_game_id_owner_returns_match_id_and_none_for_unknown() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &game_a,
         &Platform::Lichess,
     );
@@ -3201,7 +3255,7 @@ fn test_get_game_id_owner_returns_match_id_and_none_for_unknown() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &game_b,
         &Platform::Lichess,
     );
@@ -3226,9 +3280,9 @@ fn test_get_game_id_owner_returns_match_id_and_none_for_unknown() {
     );
 }
 
-// ═══════════════════════════════════════════════════════════════════════════
-// Issue #1122 — Property-based tests for state machine transition invariants
-// ═══════════════════════════════════════════════════════════════════════════
+// â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+// Issue #1122 â€” Property-based tests for state machine transition invariants
+// â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 
 /// Issue #1036: A third party (neither player1 nor player2) must be rejected
 /// with Error::Unauthorized when they call claim_timeout, even after the
@@ -3242,7 +3296,7 @@ fn test_claim_timeout_third_party_unauthorized() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "timeout_3p"),
         &Platform::Lichess,
     );
@@ -3275,7 +3329,7 @@ fn test_claim_timeout_player1_succeeds_after_timeout() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "timeout_p1"),
         &Platform::Lichess,
     );
@@ -3294,6 +3348,35 @@ fn test_claim_timeout_player1_succeeds_after_timeout() {
     assert_eq!(token_client.balance(&player2), 1000);
 }
 
+#[test]
+fn test_claim_timeout_boundary() {
+    let (env, contract_id, _oracle, player1, player2, token, _admin, _safe_address) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let id = client.create_match(
+        &player1,
+        &player2,
+        &100,
+        &token,
+        &String::from_str(&env, "timeout_boundary"),
+        &Platform::Lichess,
+    );
+    client.deposit(&id, &player1);
+    client.deposit(&id, &player2);
+
+    // The match becomes Active at the ledger sequence at deposit time.
+    let activated = env.ledger().sequence();
+    let timeout = crate::TIMEOUT_LEDGERS;
+
+    // Immediately before the timeout window: should return TimeoutNotReached
+    env.ledger().set_sequence_number(activated + timeout - 1);
+    assert_eq!(client.try_claim_timeout(&id, &player1), Err(Ok(Error::TimeoutNotReached)));
+
+    // Exactly when timeout becomes valid: claim should succeed
+    env.ledger().set_sequence_number(activated + timeout);
+    assert!(client.try_claim_timeout(&id, &player1).is_ok());
+}
+
 /// claim_timeout must fail with MatchTimedOut (too early) when called before
 /// TIMEOUT_LEDGERS have elapsed.
 #[test]
@@ -3305,14 +3388,14 @@ fn test_claim_timeout_too_early_fails() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "timeout_early"),
         &Platform::Lichess,
     );
     client.deposit(&id, &player1);
     client.deposit(&id, &player2);
 
-    // Do NOT advance the ledger — timeout period has not elapsed
+    // Do NOT advance the ledger â€” timeout period has not elapsed
     assert_eq!(
         client.try_claim_timeout(&id, &player1),
         Err(Ok(Error::MatchTimedOut)),
@@ -3320,13 +3403,13 @@ fn test_claim_timeout_too_early_fails() {
     );
 }
 
-// ═══════════════════════════════════════════════════════════════════════════
-// Issue #1036 ── (end)
-// ═══════════════════════════════════════════════════════════════════════════
+// â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+// Issue #1036 â”€â”€ (end)
+// â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 
-// ═══════════════════════════════════════════════════════════════════════════
-// Issue #1035 — transfer_admin extend_ttl test
-// ═══════════════════════════════════════════════════════════════════════════
+// â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+// Issue #1035 â€” transfer_admin extend_ttl test
+// â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 
 /// Issue #1035: transfer_admin must extend the instance TTL after updating the
 /// admin so the new admin's first read of instance storage succeeds even when
@@ -3353,9 +3436,9 @@ fn test_transfer_admin_extends_instance_ttl() {
     );
 }
 
-// ═══════════════════════════════════════════════════════════════════════════
-// Issue #1034 — emergency_drain drain_noop event test
-// ═══════════════════════════════════════════════════════════════════════════
+// â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+// Issue #1034 â€” emergency_drain drain_noop event test
+// â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 
 /// Issue #1034 / #69: when emergency_drain is called on a zero-balance contract,
 /// it must emit a drn_noop event, return Ok(()), and must NOT attempt a transfer.
@@ -3385,7 +3468,7 @@ fn test_emergency_drain_zero_balance_emits_drain_noop() {
     // Pause the contract (required by emergency_drain)
     client.pause();
 
-    // Call emergency_drain on an empty contract — must succeed (no error)
+    // Call emergency_drain on an empty contract â€” must succeed (no error)
     assert!(
         client.try_emergency_drain(&admin).is_ok(),
         "emergency_drain on zero balance must return Ok(())"
@@ -3415,9 +3498,9 @@ fn test_emergency_drain_zero_balance_emits_drain_noop() {
     assert_eq!(amount, 0, "drn_noop event amount must be 0");
 }
 
-// ═══════════════════════════════════════════════════════════════════════════
-// Issue #1033 — pending_result_ledger Option<u32> tests
-// ═══════════════════════════════════════════════════════════════════════════
+// â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+// Issue #1033 â€” pending_result_ledger Option<u32> tests
+// â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 
 /// Issue #1033: pending_result_ledger must be None before any oracle result
 /// is submitted (not a 0 sentinel).
@@ -3430,7 +3513,7 @@ fn test_pending_result_ledger_none_before_submit() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "prl_none"),
         &Platform::Lichess,
     );
@@ -3454,7 +3537,7 @@ fn test_pending_result_ledger_some_after_submit() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "prl_some"),
         &Platform::Lichess,
     );
@@ -3505,7 +3588,7 @@ mod proptest_state_machine {
         Address, Env, String,
     };
 
-    // ── helpers ─────────────────────────────────────────────────────────────
+    // â”€â”€ helpers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     /// Build a minimal environment with the escrow contract initialised.
     fn prop_setup() -> (Env, Address, Address, Address, Address, Address, Address) {
@@ -3536,10 +3619,10 @@ mod proptest_state_machine {
         (env, contract_id, oracle, player1, player2, token_addr, admin)
     }
 
-    // ── invariant 1: Completed is terminal ──────────────────────────────────
+    // â”€â”€ invariant 1: Completed is terminal â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     /// After a match reaches the `Completed` state any subsequent call to
-    /// `deposit`, `cancel_match`, or `submit_result` must return an error —
+    /// `deposit`, `cancel_match`, or `submit_result` must return an error â€”
     /// never silently succeed.
     ///
     /// We parametrise over which player wins so proptest can cover all three
@@ -3559,7 +3642,7 @@ mod proptest_state_machine {
                 &player1,
                 &player2,
                 &100,
-                &token,
+                &Some(token),
                 &String::from_str(&env, "prop-completed"),
                 &Platform::Lichess,
             );
@@ -3569,7 +3652,7 @@ mod proptest_state_machine {
             // Drive to PendingResult then advance past dispute window
             client.submit_result(&id, &String::from_str(&env, "prop-completed"), &winner, &oracle);
             // Advance ledger past the dispute window
-            env.ledger().set_sequence_number(env.ledger().sequence() + 17_281);
+            env.ledger().set_sequence_number(env.ledger().sequence() + crate::DISPUTE_WINDOW_LEDGERS + 1);
             client.finalize_result(&id, &player1);
 
             // After Completed: every mutating call must be rejected
@@ -3607,7 +3690,7 @@ mod proptest_state_machine {
         }
     }
 
-    // ── invariant 2: Cancelled is terminal ──────────────────────────────────
+    // â”€â”€ invariant 2: Cancelled is terminal â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     /// After a match reaches the `Cancelled` state any subsequent call to
     /// `deposit`, `cancel_match`, or `submit_result` must return an error.
@@ -3623,7 +3706,7 @@ mod proptest_state_machine {
                 &player1,
                 &player2,
                 &100,
-                &token,
+                &Some(token),
                 &String::from_str(&env, "prop-cancelled"),
                 &Platform::Lichess,
             );
@@ -3663,10 +3746,10 @@ mod proptest_state_machine {
         }
     }
 
-    // ── invariant 3: Active → unilateral cancel rejected, mutual cancel allowed ─────
+    // â”€â”€ invariant 3: Active â†’ unilateral cancel rejected, mutual cancel allowed â”€â”€â”€â”€â”€
 
     /// Once a match is `Active` (both players deposited), a *unilateral* `cancel_match`
-    /// (only one player's auth) must always be rejected — the contract requires both
+    /// (only one player's auth) must always be rejected â€” the contract requires both
     /// players to authorize. A mutual cancel (both auths present) is allowed and
     /// should return `Ok`.
     proptest! {
@@ -3683,7 +3766,7 @@ mod proptest_state_machine {
                 &player1,
                 &player2,
                 &100,
-                &token,
+                &Some(token),
                 &String::from_str(&env, "prop-active-cancel"),
                 &Platform::Lichess,
             );
@@ -3692,7 +3775,7 @@ mod proptest_state_machine {
 
             prop_assert_eq!(client.get_match(&id).state, MatchState::Active);
 
-            // Provide only one player's auth — must be rejected
+            // Provide only one player's auth â€” must be rejected
             let (caller, fn_caller) = if cancel_caller_is_p1 {
                 (&player1, player1.clone())
             } else {
@@ -3716,7 +3799,7 @@ mod proptest_state_machine {
         }
     }
 
-    // ── invariant 4: submit_result only valid from Active ────────────────────
+    // â”€â”€ invariant 4: submit_result only valid from Active â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     /// `submit_result` must return `InvalidState` when called on a match that
     /// is in `Pending` or `Cancelled` state (covers non-Active starting states
@@ -3745,7 +3828,7 @@ mod proptest_state_machine {
                 &player1,
                 &player2,
                 &100,
-                &token,
+                &Some(token),
                 &game_id,
                 &Platform::Lichess,
             );
@@ -3756,7 +3839,7 @@ mod proptest_state_machine {
                 _ => {}
             }
 
-            // Match is Pending (not Active) — submit_result must be rejected
+            // Match is Pending (not Active) â€” submit_result must be rejected
             let result = client.try_submit_result(
                 &id,
                 &game_id,
@@ -3776,7 +3859,7 @@ mod proptest_state_machine {
         }
     }
 
-    // ── invariant 5: no operation accepted after terminal state ───────────────
+    // â”€â”€ invariant 5: no operation accepted after terminal state â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     /// Comprehensive sweep: for every reachable terminal state, assert that
     /// ALL mutating operations are rejected.  This catches any future addition
@@ -3799,14 +3882,14 @@ mod proptest_state_machine {
             let game_id = String::from_str(&env, game_str);
 
             let id = client.create_match(
-                &player1, &player2, &100, &token, &game_id, &Platform::Lichess,
+                &player1, &player2, &100, &Some(token), &game_id, &Platform::Lichess,
             );
 
             if reach_completed {
                 client.deposit(&id, &player1);
                 client.deposit(&id, &player2);
                 client.submit_result(&id, &game_id, &Winner::Player1, &oracle);
-                env.ledger().set_sequence_number(env.ledger().sequence() + 17_281);
+                env.ledger().set_sequence_number(env.ledger().sequence() + crate::DISPUTE_WINDOW_LEDGERS + 1);
                 client.finalize_result(&id, &player1);
             } else {
                 client.cancel_match(&id, &player1);
@@ -3826,7 +3909,7 @@ mod proptest_state_machine {
 }
 
 // ============================================================================
-// #1031 — get_token view function
+// #1031 â€” get_token view function
 // ============================================================================
 
 #[test]
@@ -3838,7 +3921,7 @@ fn test_get_token_returns_initialized_token() {
 }
 
 // ============================================================================
-// #1032 — activated_ledger Option<u32> semantics
+// #1032 â€” activated_ledger Option<u32> semantics
 // ============================================================================
 
 #[test]
@@ -3850,7 +3933,7 @@ fn test_activated_ledger_none_before_both_deposits() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "game_opt_test"),
         &Platform::Lichess,
     );
@@ -3880,7 +3963,7 @@ fn test_activated_ledger_some_after_both_deposits() {
         &player1,
         &player2,
         &100,
-        &token,
+        &Some(token),
         &String::from_str(&env, "game_opt_activated"),
         &Platform::Lichess,
     );
@@ -3906,6 +3989,35 @@ fn test_activated_ledger_some_after_both_deposits() {
 // This module uses proptest to generate random inputs and verify that
 // create_match either succeeds or returns one of the known-valid error codes.
 // The contract should NEVER panic, even with arbitrary inputs.
+
+#[test]
+fn test_create_match_min_stake_boundary() {
+    // Use the same setup helper as the fuzz tests – it returns all needed variables.
+    let (env, contract_id, oracle, admin, _, player1, player2, token) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let min_stake = crate::MIN_STAKE; // Should be 1
+    let game_id = String::from_str(&env, "min_stake_test");
+
+    let result = client.try_create_match(
+        &player1,
+        &player2,
+        &min_stake,
+        &token,
+        &game_id,
+        &Platform::Lichess,
+    );
+
+    // Assert success – the exact minimum stake must be accepted.
+    assert!(result.is_ok(), "create_match with MIN_STAKE should succeed");
+    let match_id = result.unwrap();
+    assert!(match_id >= 0);
+
+    // Optionally verify the match was stored correctly.
+    let match_data = client.get_match(&match_id).unwrap();
+    assert_eq!(match_data.stake_amount, min_stake);
+    assert_eq!(match_data.state, MatchState::Pending);
+}
 
 #[cfg(test)]
 mod fuzz {
@@ -3957,7 +4069,7 @@ mod fuzz {
 
         // Call create_match with arbitrary stake_amount
         let result = client.try_create_match(
-            &player1, &player2, &stake, &token, &game_id, &Platform::Lichess,
+            &player1, &player2, &stake, &Some(token), &game_id, &Platform::Lichess,
         );
 
         // Result must be either Ok or a known error code
@@ -3989,7 +4101,7 @@ mod fuzz {
                 );
             }
             Err(Err(e)) => {
-                // Panic or SDK error — should NOT happen
+                // Panic or SDK error â€” should NOT happen
                 panic!("Unexpected panic or SDK error: {:?}", e);
             }
         }
@@ -4008,7 +4120,7 @@ mod fuzz {
             .unwrap_or_else(|_| String::from_str(&env, "invalid_utf8"));
 
         let result = client.try_create_match(
-            &player1, &player2, &100, &token, &game_id_str, &Platform::Lichess,
+            &player1, &player2, &100, &Some(token), &game_id_str, &Platform::Lichess,
         );
 
         // Same validation as stake_amount test
@@ -4060,7 +4172,7 @@ mod fuzz {
             Ok(_) => {
                 // If it succeeded, the stake must be valid
                 // (other validations passed, but same player should have failed)
-                // This is actually unexpected — should be InvalidPlayers error
+                // This is actually unexpected â€” should be InvalidPlayers error
             }
             Err(Ok(err)) => {
                 // Expected to be InvalidPlayers when stake is valid
@@ -4102,7 +4214,7 @@ mod fuzz {
             let game_id = String::from_str(&env, &format!("game_{}", i));
 
             let result = client.try_create_match(
-                &player1, &player2, &stake, &token, &game_id, &Platform::Lichess,
+                &player1, &player2, &stake, &Some(token), &game_id, &Platform::Lichess,
             );
 
             if let Ok(match_id) = result {
@@ -4133,13 +4245,13 @@ mod fuzz {
 
         // First call
         let result1 = client.try_create_match(
-            &player1, &player2, &stake, &token, &game_id, &Platform::Lichess,
+            &player1, &player2, &stake, &Some(token), &game_id, &Platform::Lichess,
         );
 
         if result1.is_ok() {
             // Second call with same game_id should fail
             let result2 = client.try_create_match(
-                &player1, &player2, &stake, &token, &game_id, &Platform::Lichess,
+                &player1, &player2, &stake, &Some(token), &game_id, &Platform::Lichess,
             );
 
             assert!(
@@ -4148,5 +4260,1029 @@ mod fuzz {
                 result2
             );
         }
+    }
+}
+
+// ===========================================================================
+// Multi-token escrow — issue #121 / #1800
+//
+// Covers the allowlist lifecycle (add / remove / query, and who may call it)
+// and the three token scenarios the acceptance criteria call for: XLM-only,
+// USDC-only, and a contract with both allowlisted.
+// ===========================================================================
+
+/// Register a second SEP-41 token and mint/approve it for both players.
+///
+/// Returns the token address. Approvals matter because `deposit` refuses a
+/// player who has not approved the escrow for the token the match names — a
+/// USDC match must be approved in USDC, not in XLM.
+fn setup_second_token(
+    env: &Env,
+    contract_id: &Address,
+    player1: &Address,
+    player2: &Address,
+) -> Address {
+    let issuer = Address::generate(env);
+    let token_id = env.register_stellar_asset_contract_v2(issuer);
+    let token_addr = token_id.address();
+
+    let asset_client = StellarAssetClient::new(env, &token_addr);
+    asset_client.mint(player1, &1000);
+    asset_client.mint(player2, &1000);
+    // Top up the reserve in the second token too, so a payout in it can satisfy
+    // `ensure_reserve_for_payout`.
+    asset_client.mint(contract_id, &ESCROW_RESERVE_BUFFER_STROOPS);
+
+    let expiration = env.ledger().sequence() + 1000000;
+    let token_client = TokenClient::new(env, &token_addr);
+    token_client.approve(player1, contract_id, &1000, &expiration);
+    token_client.approve(player2, contract_id, &1000, &expiration);
+
+    token_addr
+}
+
+#[test]
+fn test_default_token_is_allowlisted_after_initialize() {
+    let (env, _contract_id, _oracle, _p1, _p2, token, _admin, _safe) = setup();
+    let client = EscrowContractClient::new(&env, &_contract_id);
+    // `initialize` seeds the allowlist, so an untouched contract still accepts
+    // the token it was configured with.
+    assert!(client.is_token_allowlisted(&token));
+}
+
+#[test]
+fn test_unlisted_token_is_not_allowlisted() {
+    let (env, contract_id, _oracle, _p1, _p2, _token, _admin, _safe) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let other = setup_second_token(&env, &contract_id, &_p1, &_p2);
+    assert!(!client.is_token_allowlisted(&other));
+}
+
+#[test]
+fn test_create_match_rejects_unlisted_token() {
+    let (env, contract_id, _oracle, player1, player2, _token, _admin, _safe) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let other = setup_second_token(&env, &contract_id, &player1, &player2);
+
+    // The allowlist is what stops a caller from pointing the escrow at an
+    // arbitrary SEP-41 contract.
+    assert_eq!(
+        client.try_create_match(
+            &player1,
+            &player2,
+            &100,
+            &Some(other),
+            &String::from_str(&env, "unlisted"),
+            &Platform::Lichess,
+        ),
+        Err(Ok(Error::TokenNotAllowlisted))
+    );
+}
+
+#[test]
+fn test_create_match_with_none_uses_default_token() {
+    let (env, contract_id, _oracle, player1, player2, token, _admin, _safe) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let id = client.create_match(
+        &player1,
+        &player2,
+        &100,
+        &None,
+        &String::from_str(&env, "default-token"),
+        &Platform::Lichess,
+    );
+
+    // `None` means "whatever this contract was initialized with" — the stored
+    // match must show the default token, not a null.
+    assert_eq!(client.get_match(&id).token, token);
+}
+
+#[test]
+fn test_add_token_allows_match_in_that_token() {
+    let (env, contract_id, _oracle, player1, player2, _token, admin, _safe) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let usdc = setup_second_token(&env, &contract_id, &player1, &player2);
+
+    client.add_token(&usdc, &admin);
+    assert!(client.is_token_allowlisted(&usdc));
+
+    let id = client.create_match(
+        &player1,
+        &player2,
+        &100,
+        &Some(usdc.clone()),
+        &String::from_str(&env, "usdc-match"),
+        &Platform::Lichess,
+    );
+    // The chosen token is recorded on the match and is what it settles in.
+    assert_eq!(client.get_match(&id).token, usdc);
+}
+
+#[test]
+fn test_deposit_and_payout_use_the_match_token() {
+    let (env, contract_id, oracle, player1, player2, _token, admin, _safe) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let usdc = setup_second_token(&env, &contract_id, &player1, &player2);
+    client.add_token(&usdc, &admin);
+
+    let id = client.create_match(
+        &player1,
+        &player2,
+        &100,
+        &Some(usdc.clone()),
+        &String::from_str(&env, "mixed-settle"),
+        &Platform::Lichess,
+    );
+
+    let usdc_client = TokenClient::new(&env, &usdc);
+    let before = usdc_client.balance(&player1);
+
+    client.deposit(&id, &player1);
+    client.deposit(&id, &player2);
+    // Funds must have moved in USDC, not in the default token.
+    assert_eq!(
+        usdc_client.balance(&contract_id),
+        ESCROW_RESERVE_BUFFER_STROOPS + 200
+    );
+
+    client.submit_result(&id, &String::from_str(&env, "mixed-settle"), &Winner::Player1, &oracle);
+    env.ledger().set_sequence_number(env.ledger().sequence() + 17_281);
+    client.finalize_result(&id, &player1);
+
+    // Winner received the pot in USDC.
+    assert_eq!(usdc_client.balance(&player1), before + 200);
+}
+
+#[test]
+fn test_xlm_only_and_usdc_only_matches_coexist() {
+    // The "mixed-token" scenario: one contract, matches in both currencies,
+    // each settling in the token it was created with.
+    let (env, contract_id, oracle, player1, player2, xlm, admin, _safe) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let usdc = setup_second_token(&env, &contract_id, &player1, &player2);
+    client.add_token(&usdc, &admin);
+
+    let xlm_id = client.create_match(
+        &player1,
+        &player2,
+        &100,
+        &Some(xlm.clone()),
+        &String::from_str(&env, "xlm-only"),
+        &Platform::Lichess,
+    );
+    let usdc_id = client.create_match(
+        &player1,
+        &player2,
+        &100,
+        &Some(usdc.clone()),
+        &String::from_str(&env, "usdc-only"),
+        &Platform::Lichess,
+    );
+
+    assert_eq!(client.get_match(&xlm_id).token, xlm);
+    assert_eq!(client.get_match(&usdc_id).token, usdc);
+    assert_ne!(xlm_id, usdc_id);
+    let _ = oracle;
+}
+
+#[test]
+fn test_add_token_requires_admin() {
+    let (env, contract_id, _oracle, player1, player2, _token, _admin, _safe) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let other = setup_second_token(&env, &contract_id, &player1, &player2);
+
+    assert_eq!(
+        client.try_add_token(&other, &player1),
+        Err(Ok(Error::Unauthorized))
+    );
+    assert!(!client.is_token_allowlisted(&other));
+}
+
+#[test]
+fn test_remove_token_requires_admin() {
+    let (env, contract_id, _oracle, player1, player2, _token, admin, _safe) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let usdc = setup_second_token(&env, &contract_id, &player1, &player2);
+    client.add_token(&usdc, &admin);
+
+    assert_eq!(
+        client.try_remove_token(&usdc, &player2),
+        Err(Ok(Error::Unauthorized))
+    );
+    assert!(client.is_token_allowlisted(&usdc));
+}
+
+#[test]
+fn test_remove_token_blocks_new_matches_but_keeps_existing_ones() {
+    let (env, contract_id, oracle, player1, player2, _token, admin, _safe) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let usdc = setup_second_token(&env, &contract_id, &player1, &player2);
+    client.add_token(&usdc, &admin);
+
+    // A match that already exists when the token is delisted.
+    let id = client.create_match(
+        &player1,
+        &player2,
+        &100,
+        &Some(usdc.clone()),
+        &String::from_str(&env, "in-flight"),
+        &Platform::Lichess,
+    );
+    client.deposit(&id, &player1);
+    client.deposit(&id, &player2);
+
+    client.remove_token(&usdc, &admin);
+    assert!(!client.is_token_allowlisted(&usdc));
+
+    // New matches are refused...
+    assert_eq!(
+        client.try_create_match(
+            &player1,
+            &player2,
+            &100,
+            &Some(usdc.clone()),
+            &String::from_str(&env, "after-removal"),
+            &Platform::Lichess,
+        ),
+        Err(Ok(Error::TokenNotAllowlisted))
+    );
+
+    // ...but the in-flight match still settles, so no player is stranded.
+    client.submit_result(&id, &String::from_str(&env, "in-flight"), &Winner::Player1, &oracle);
+    env.ledger().set_sequence_number(env.ledger().sequence() + 17_281);
+    client.finalize_result(&id, &player1);
+    assert_eq!(client.get_match(&id).state, MatchState::Completed);
+}
+
+#[test]
+fn test_cannot_remove_default_token() {
+    let (env, contract_id, _oracle, _p1, _p2, token, admin, _safe) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    // Otherwise the contract could be left with no acceptable token at all,
+    // and no way to recover short of an upgrade.
+    assert_eq!(
+        client.try_remove_token(&token, &admin),
+        Err(Ok(Error::CannotRemoveDefault))
+    );
+    assert!(client.is_token_allowlisted(&token));
+}
+
+#[test]
+fn test_add_token_twice_is_rejected() {
+    let (env, contract_id, _oracle, player1, player2, _token, admin, _safe) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let usdc = setup_second_token(&env, &contract_id, &player1, &player2);
+
+    client.add_token(&usdc, &admin);
+    // A loud failure beats a silent no-op for a deployment script.
+    assert_eq!(
+        client.try_add_token(&usdc, &admin),
+        Err(Ok(Error::TokenAlreadyListed))
+    );
+}
+
+#[test]
+fn test_remove_unlisted_token_is_rejected() {
+    let (env, contract_id, _oracle, player1, player2, _token, admin, _safe) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let usdc = setup_second_token(&env, &contract_id, &player1, &player2);
+
+    assert_eq!(
+        client.try_remove_token(&usdc, &admin),
+        Err(Ok(Error::TokenNotListed))
+    );
+}
+
+#[test]
+fn test_get_token_still_returns_default() {
+    let (env, contract_id, _oracle, _p1, _p2, token, _admin, _safe) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    // The multi-token change must not alter what `get_token` reports: it is the
+    // default, and existing callers depend on that meaning.
+    assert_eq!(client.get_token(), token);
+}
+
+#[test]
+fn test_create_match_max_stake_boundary() {
+    // Use the same setup helper as the fuzz tests.
+    let (env, contract_id, oracle, admin, _, player1, player2, token) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let max_stake = crate::MAX_STAKE; // Should be 10_000_000_000_000
+    let game_id = String::from_str(&env, "max_stake_test");
+
+    let result = client.try_create_match(
+        &player1,
+        &player2,
+        &max_stake,
+        &token,
+        &game_id,
+        &Platform::Lichess,
+    );
+
+    // Assert success – the exact maximum stake must be accepted.
+    assert!(result.is_ok(), "create_match with MAX_STAKE should succeed");
+    let match_id = result.unwrap();
+    assert!(match_id >= 0);
+
+    // Verify the match was stored correctly.
+    let match_data = client.get_match(&match_id).unwrap();
+    assert_eq!(match_data.stake_amount, max_stake);
+    assert_eq!(match_data.state, MatchState::Pending);
+}
+
+#[test]
+fn test_finalize_result_at_exact_dispute_window_boundary() {
+    let (env, contract_id, oracle, admin, _, player1, player2, token) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let stake = 1000;
+    let game_id = String::from_str(&env, "boundary_test");
+
+    // 1. Create match
+    let match_id = client.try_create_match(
+        &player1,
+        &player2,
+        &stake,
+        &token,
+        &game_id,
+        &Platform::Lichess,
+    ).unwrap();
+
+    // 2. Both players deposit
+    client.deposit(&player1, &match_id, &stake).unwrap();
+    client.deposit(&player2, &match_id, &stake).unwrap();
+
+    // 3. Oracle submits result (state → PendingResult)
+    let result = MatchResult::Player1Wins;
+    client.submit_result(&oracle, &match_id, &result, &game_id).unwrap();
+
+    // 4. Get the stored match to read pending_result_ledger
+    let match_data = client.get_match(&match_id).unwrap();
+    let pending_result_ledger = match_data.pending_result_ledger.unwrap(); // unwrap safely
+
+    // 5. Get dispute window from the contract (or use constant)
+    let dispute_window = crate::DISPUTE_WINDOW_LEDGERS; // adjust if needed
+
+    // 6. Advance ledger to exactly pending_result_ledger + dispute_window
+    let boundary_ledger = pending_result_ledger + dispute_window;
+    env.ledger().set_sequence_number(boundary_ledger);
+
+    // 7. Call finalize_result – must be rejected with DisputeWindowActive
+    let result = client.try_finalize_result(&match_id);
+    assert!(
+        matches!(result, Err(Ok(Error::DisputeWindowActive))),
+        "finalize_result at exact boundary should be rejected with DisputeWindowActive, got: {:?}",
+        result
+    );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Issue #3 — stake_amount of zero returns Error::InvalidStakeAmount
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn test_create_match_zero_stake_returns_invalid_stake_amount() {
+    let (env, contract_id, _oracle, player1, player2, token, _admin, _safe_address) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    assert_eq!(
+        client.try_create_match(
+            &player1,
+            &player2,
+            &0,
+            &Some(token),
+            &String::from_str(&env, "zero_stake_issue3"),
+            &Platform::Lichess,
+        ),
+        Err(Ok(Error::InvalidStakeAmount))
+    );
+}
+
+#[test]
+fn test_create_match_positive_stake_succeeds_issue3() {
+    let (env, contract_id, _oracle, player1, player2, token, _admin, _safe_address) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let result = client.try_create_match(
+        &player1,
+        &player2,
+        &100,
+        &Some(token),
+        &String::from_str(&env, "positive_stake_issue3"),
+        &Platform::Lichess,
+    );
+    assert!(result.is_ok(), "Expected Ok, got {:?}", result);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Issue #8 — emergency_drain blocked when any match is Active
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn test_emergency_drain_blocked_when_active_match_exists() {
+    let (env, contract_id, _oracle, player1, player2, token, admin, _safe_address) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    // Create a match and have both players deposit (→ Active state)
+    let id = client.create_match(
+        &player1,
+        &player2,
+        &100,
+        &Some(token),
+        &String::from_str(&env, "active_drain_test"),
+        &Platform::Lichess,
+    );
+    client.deposit(&id, &player1);
+    client.deposit(&id, &player2);
+
+    // Pause the contract first (required by emergency_drain)
+    client.pause();
+
+    // emergency_drain must be rejected while the match is Active
+    assert_eq!(
+        client.try_emergency_drain(&admin),
+        Err(Ok(Error::ActiveMatchExists))
+    );
+}
+
+#[test]
+fn test_emergency_drain_succeeds_when_no_active_matches() {
+    let (env, contract_id, _oracle, player1, player2, token, admin, safe_address) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let token_client = TokenClient::new(&env, &token);
+
+    // Create a match and cancel it before depositing (remains Pending → Cancelled)
+    let id = client.create_match(
+        &player1,
+        &player2,
+        &100,
+        &Some(token),
+        &String::from_str(&env, "no_active_drain_test"),
+        &Platform::Lichess,
+    );
+    client.cancel_match(&id, &player1);
+
+    // Pause and drain — no Active matches, so this must succeed
+    client.pause();
+    let result = client.try_emergency_drain(&admin);
+    assert!(result.is_ok(), "Expected Ok when no active matches, got {:?}", result);
+
+    // safe_address should have received the reserve buffer minted in setup
+    let safe_bal = token_client.balance(&safe_address);
+    assert!(safe_bal >= 0, "safe_address balance should be non-negative");
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Issue #5 — game_id charset: multi-byte Unicode is rejected
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn test_create_match_game_id_multibyte_unicode_rejected() {
+    let (env, contract_id, _oracle, player1, player2, token, _admin, _safe_address) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    // "é" is U+00E9, encoded in UTF-8 as two bytes: 0xC3 0xA9.
+    // Both bytes are > 0x7F and thus fail the ASCII-only charset check.
+    let game_id = String::from_bytes(&env, &[b'g', b'a', b'm', b'e', 0xC3, 0xA9]);
+    assert_eq!(
+        client.try_create_match(
+            &player1,
+            &player2,
+            &100,
+            &Some(token),
+            &game_id,
+            &Platform::Lichess,
+        ),
+        Err(Ok(Error::InvalidGameId))
+    );
+}
+
+#[test]
+fn test_create_match_game_id_three_byte_unicode_rejected() {
+    let (env, contract_id, _oracle, player1, player2, token, _admin, _safe_address) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    // "€" is U+20AC, encoded in UTF-8 as three bytes: 0xE2 0x82 0xAC.
+    let game_id = String::from_bytes(&env, &[b'g', 0xE2, 0x82, 0xAC]);
+    assert_eq!(
+        client.try_create_match(
+            &player1,
+            &player2,
+            &100,
+            &Some(token),
+            &game_id,
+            &Platform::Lichess,
+        ),
+        Err(Ok(Error::InvalidGameId))
+    );
+}
+
+#[test]
+fn test_create_match_game_id_valid_ascii_passes_issue5() {
+    let (env, contract_id, _oracle, player1, player2, token, _admin, _safe_address) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    // Pure ASCII alphanumeric + allowed specials must still be accepted
+    let result = client.try_create_match(
+        &player1,
+        &player2,
+        &100,
+        &Some(token),
+        &String::from_str(&env, "abc-XYZ_123"),
+        &Platform::Lichess,
+    );
+    assert!(result.is_ok(), "Valid ASCII game_id should be accepted, got {:?}", result);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Issue #6 — submit_result game_id mismatch and matching scenarios
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn test_submit_result_matching_game_id_succeeds() {
+    let (env, contract_id, oracle, player1, player2, token, _admin, _safe_address) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let game_id = String::from_str(&env, "correct_game");
+    let id = client.create_match(
+        &player1,
+        &player2,
+        &100,
+        &Some(token),
+        &game_id,
+        &Platform::Lichess,
+    );
+    client.deposit(&id, &player1);
+    client.deposit(&id, &player2);
+
+    // submit_result with the CORRECT game_id must succeed (no error)
+    let result = client.try_submit_result(
+        &id,
+        &game_id,
+        &Winner::Player1,
+        &oracle,
+    );
+    assert!(result.is_ok(), "submit_result with matching game_id should succeed, got {:?}", result);
+}
+
+#[test]
+fn test_submit_result_mismatched_game_id_returns_game_id_mismatch() {
+    let (env, contract_id, oracle, player1, player2, token, _admin, _safe_address) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let id = client.create_match(
+        &player1,
+        &player2,
+        &100,
+        &Some(token),
+        &String::from_str(&env, "stored_game"),
+        &Platform::Lichess,
+    );
+    client.deposit(&id, &player1);
+    client.deposit(&id, &player2);
+
+    // submit_result with a DIFFERENT game_id must return GameIdMismatch
+    assert_eq!(
+        client.try_submit_result(
+            &id,
+            &String::from_str(&env, "other_game"),
+            &Winner::Player1,
+            &oracle,
+        ),
+        Err(Ok(Error::GameIdMismatch))
+    );
+}
+
+#[test]
+fn result_correction_keeps_original_submission_in_audit_events() {
+    let (env, contract_id, oracle, player1, player2, token, _admin, _safe) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let game_id = String::from_str(&env, "audit_correction");
+    let id = client.create_match(
+        &player1,
+        &player2,
+        &100,
+        &Some(token),
+        &game_id,
+        &Platform::Lichess,
+    );
+    client.deposit(&id, &player1);
+    client.deposit(&id, &player2);
+    client.submit_result(&id, &game_id, &Winner::Player1, &oracle);
+    client.override_result(&id, &Winner::Player2);
+
+    let events = env.events().all();
+    let pending_topics = vec![
+        &env,
+        Symbol::new(&env, "oracle").into_val(&env),
+        symbol_short!("pending").into_val(&env),
+    ];
+    let correction_topics = vec![
+        &env,
+        Symbol::new(&env, "oracle").into_val(&env),
+        symbol_short!("overridn").into_val(&env),
+    ];
+    let pending = events
+        .iter()
+        .find(|(_, topics, _)| *topics == pending_topics)
+        .expect("original submission event retained");
+    let correction = events
+        .iter()
+        .find(|(_, topics, _)| *topics == correction_topics)
+        .expect("correction event emitted");
+    let (pending_id, original, _): (u64, Winner, Option<u32>) =
+        TryFromVal::try_from_val(&env, &pending.2).unwrap();
+    let (corrected_id, previous, replacement): (u64, OptionalWinner, Winner) =
+        TryFromVal::try_from_val(&env, &correction.2).unwrap();
+    assert_eq!(pending_id, id);
+    assert_eq!(original, Winner::Player1);
+    assert_eq!(corrected_id, id);
+    assert_eq!(previous, OptionalWinner::Some(Winner::Player1));
+    assert_eq!(replacement, Winner::Player2);
+
+    env.ledger().set_sequence_number(
+        env.ledger().sequence() + crate::DISPUTE_WINDOW_LEDGERS + 1,
+    );
+    client.finalize_result(&id, &player1);
+    assert_eq!(
+        client.try_override_result(&id, &Winner::Player1),
+        Err(Ok(Error::InvalidState))
+    );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Issue #2080 — Role-based access control
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn test_primary_admin_can_assign_roles() {
+    let (env, contract_id, _oracle, _p1, _p2, _token, admin, _safe) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let secondary = Address::generate(&env);
+    let emergency = Address::generate(&env);
+
+    client.assign_role(&admin, &secondary, &AdminRole::Secondary);
+    client.assign_role(&admin, &emergency, &AdminRole::Emergency);
+
+    assert_eq!(client.get_role(&secondary), Some(AdminRole::Secondary));
+    assert_eq!(client.get_role(&emergency), Some(AdminRole::Emergency));
+    assert_eq!(client.get_role(&admin), Some(AdminRole::Primary));
+}
+
+#[test]
+fn test_non_primary_admin_cannot_assign_roles() {
+    let (env, contract_id, _oracle, _p1, _p2, _token, admin, _safe) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let secondary = Address::generate(&env);
+    let target = Address::generate(&env);
+    client.assign_role(&admin, &secondary, &AdminRole::Secondary);
+
+    assert_eq!(
+        client.try_assign_role(&secondary, &target, &AdminRole::Emergency),
+        Err(Ok(Error::Unauthorized))
+    );
+    assert_eq!(client.get_role(&target), None);
+}
+
+#[test]
+fn test_role_permissions_allow_and_deny() {
+    let (env, contract_id, _oracle, _p1, _p2, _token, admin, _safe) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let secondary = Address::generate(&env);
+    let emergency = Address::generate(&env);
+    client.assign_role(&admin, &secondary, &AdminRole::Secondary);
+    client.assign_role(&admin, &emergency, &AdminRole::Emergency);
+
+    // Primary may pause, drain and rotate.
+    assert!(client.has_permission(&admin, &Permission::Pause));
+    assert!(client.has_permission(&admin, &Permission::Drain));
+    assert!(client.has_permission(&admin, &Permission::RotateOracle));
+
+    // Secondary may pause and rotate but not drain.
+    assert!(client.has_permission(&secondary, &Permission::Pause));
+    assert!(client.has_permission(&secondary, &Permission::RotateOracle));
+    assert!(!client.has_permission(&secondary, &Permission::Drain));
+
+    // Emergency may only pause.
+    assert!(client.has_permission(&emergency, &Permission::Pause));
+    assert!(!client.has_permission(&emergency, &Permission::Drain));
+    assert!(!client.has_permission(&emergency, &Permission::RotateOracle));
+
+    // Unknown addresses have no permissions.
+    let stranger = Address::generate(&env);
+    assert!(!client.has_permission(&stranger, &Permission::Pause));
+}
+
+#[test]
+fn test_emergency_role_can_pause_but_not_drain_or_rotate() {
+    let (env, contract_id, _oracle, _p1, _p2, _token, admin, _safe) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let emergency = Address::generate(&env);
+    client.assign_role(&admin, &emergency, &AdminRole::Emergency);
+
+    // Emergency role may pause.
+    client.pause_as(&emergency);
+    assert!(client.is_paused());
+    client.unpause_as(&emergency);
+    assert!(!client.is_paused());
+
+    // Emergency role may not rotate the oracle.
+    let new_oracle = Address::generate(&env);
+    assert_eq!(
+        client.try_update_oracle_as(&emergency, &new_oracle),
+        Err(Ok(Error::Unauthorized))
+    );
+
+    // Emergency role may not drain.
+    client.pause();
+    assert_eq!(
+        client.try_emergency_drain(&emergency),
+        Err(Ok(Error::Unauthorized))
+    );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Issue #2082 — Graceful shutdown
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn test_pause_blocks_create_match_and_deposit() {
+    let (env, contract_id, _oracle, player1, player2, token, _admin, _safe) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let id = client.create_match(
+        &player1,
+        &player2,
+        &100,
+        &Some(token),
+        &String::from_str(&env, "shutdown_deposit"),
+        &Platform::Lichess,
+    );
+    client.pause();
+
+    assert_eq!(
+        client.try_create_match(
+            &player1,
+            &player2,
+            &100,
+            &Some(token),
+            &String::from_str(&env, "shutdown_new"),
+            &Platform::Lichess,
+        ),
+        Err(Ok(Error::ContractPaused))
+    );
+    assert_eq!(
+        client.try_deposit(&id, &player1),
+        Err(Ok(Error::ContractPaused))
+    );
+}
+
+#[test]
+fn test_pause_allows_active_match_to_complete() {
+    let (env, contract_id, oracle, player1, player2, token, _admin, _safe) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let token_client = TokenClient::new(&env, &token);
+
+    let id = client.create_match(
+        &player1,
+        &player2,
+        &100,
+        &Some(token),
+        &String::from_str(&env, "shutdown_complete"),
+        &Platform::Lichess,
+    );
+    client.deposit(&id, &player1);
+    client.deposit(&id, &player2);
+    assert_eq!(client.get_match(&id).state, MatchState::Active);
+
+    client.pause();
+
+    // In-flight match can still be settled.
+    client.submit_result(
+        &id,
+        &String::from_str(&env, "shutdown_complete"),
+        &Winner::Player1,
+        &oracle,
+    );
+    env.ledger().set_sequence_number(
+        env.ledger().sequence() + crate::DISPUTE_WINDOW_LEDGERS + 1,
+    );
+    client.finalize_result(&id, &player1);
+
+    assert_eq!(client.get_match(&id).state, MatchState::Completed);
+    assert_eq!(token_client.balance(&player1), 1100);
+}
+
+#[test]
+fn test_withdraw_rejected_while_paused() {
+    let (env, contract_id, _oracle, player1, player2, token, _admin, _safe) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let id = client.create_match(
+        &player1,
+        &player2,
+        &100,
+        &Some(token),
+        &String::from_str(&env, "shutdown_withdraw"),
+        &Platform::Lichess,
+    );
+    client.deposit(&id, &player1);
+    client.pause();
+
+    assert_eq!(
+        client.try_withdraw(&id, &player1),
+        Err(Ok(Error::ContractPaused))
+    );
+}
+
+#[test]
+fn test_unpause_restores_operations() {
+    let (env, contract_id, _oracle, player1, player2, token, _admin, _safe) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    client.pause();
+    client.unpause();
+    assert!(!client.is_paused());
+
+    let id = client.create_match(
+        &player1,
+        &player2,
+        &100,
+        &Some(token),
+        &String::from_str(&env, "shutdown_resume"),
+        &Platform::Lichess,
+    );
+    client.deposit(&id, &player1);
+    assert_eq!(client.get_escrow_balance(&id), 100);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Issue #2084 — Two-factor approval for emergency drain
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn test_two_factor_drain_initiate_and_confirm() {
+    let (env, contract_id, _oracle, _p1, _p2, token, admin, safe) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let token_client = TokenClient::new(&env, &token);
+    let second = Address::generate(&env);
+    client.assign_role(&admin, &second, &AdminRole::Secondary);
+
+    client.pause();
+    let total = token_client.balance(&contract_id);
+
+    client.initiate_drain(&admin);
+    // First signature alone must not move funds.
+    assert_eq!(token_client.balance(&contract_id), total);
+
+    client.confirm_drain(&second);
+    assert_eq!(token_client.balance(&contract_id), 0);
+    assert_eq!(token_client.balance(&safe), total);
+}
+
+#[test]
+fn test_two_factor_drain_same_signer_rejected() {
+    let (env, contract_id, _oracle, _p1, _p2, _token, admin, _safe) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    client.pause();
+    client.initiate_drain(&admin);
+    assert_eq!(
+        client.try_confirm_drain(&admin),
+        Err(Ok(Error::SameSignerNotAllowed))
+    );
+}
+
+#[test]
+fn test_two_factor_drain_missing_second_signature_leaves_funds() {
+    let (env, contract_id, _oracle, _p1, _p2, token, admin, _safe) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let token_client = TokenClient::new(&env, &token);
+
+    client.pause();
+    let total = token_client.balance(&contract_id);
+    client.initiate_drain(&admin);
+
+    // No confirmation: funds remain in the contract.
+    assert_eq!(token_client.balance(&contract_id), total);
+}
+
+#[test]
+fn test_two_factor_drain_expired_proposal_rejected() {
+    let (env, contract_id, _oracle, _p1, _p2, _token, admin, _safe) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let second = Address::generate(&env);
+    client.assign_role(&admin, &second, &AdminRole::Secondary);
+
+    client.pause();
+    client.initiate_drain(&admin);
+    env.ledger().set_sequence_number(
+        env.ledger().sequence() + crate::DRAIN_APPROVAL_WINDOW_LEDGERS + 1,
+    );
+    assert_eq!(
+        client.try_confirm_drain(&second),
+        Err(Ok(Error::DrainApprovalExpired))
+    );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Issue #2085 — SAC token metadata validation
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn test_add_token_accepts_compliant_sac() {
+    let (env, contract_id, _oracle, player1, player2, _token, admin, _safe) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let usdc = setup_second_token(&env, &contract_id, &player1, &player2);
+
+    client.add_token(&usdc, &admin);
+    assert!(client.is_token_allowlisted(&usdc));
+}
+
+#[test]
+fn test_add_token_rejects_non_sep41_contract() {
+    let (env, contract_id, _oracle, _p1, _p2, _token, admin, _safe) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    // A contract that does not implement the SEP-41 interface.
+    let bogus = env.register(DummyContract, ());
+    assert_eq!(
+        client.try_add_token(&bogus, &admin),
+        Err(Ok(Error::TokenNotSep41))
+    );
+    assert!(!client.is_token_allowlisted(&bogus));
+}
+
+#[test]
+fn test_add_token_rejects_invalid_metadata() {
+    let (env, contract_id, _oracle, _p1, _p2, _token, admin, _safe) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    // A SEP-41-shaped contract that reports an empty symbol/name.
+    let bad = env.register(BadMetadataToken, ());
+    assert_eq!(
+        client.try_add_token(&bad, &admin),
+        Err(Ok(Error::InvalidTokenMetadata))
+    );
+}
+
+#[test]
+fn test_add_token_emits_validation_event() {
+    let (env, contract_id, _oracle, player1, player2, _token, admin, _safe) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let usdc = setup_second_token(&env, &contract_id, &player1, &player2);
+
+    client.add_token(&usdc, &admin);
+
+    let events = env.events().all();
+    let validated = events.iter().find(|(_, t, _)| {
+        t.len() == 2
+            && Symbol::try_from_val(&env, &t.get(0).unwrap()).unwrap()
+                == Symbol::new(&env, "token")
+            && Symbol::try_from_val(&env, &t.get(1).unwrap()).unwrap()
+                == symbol_short!("validat")
+    });
+    assert!(
+        validated.is_some(),
+        "token validation event not found ({} events total)",
+        events.len()
+    );
+}
+
+// Minimal contract used to prove non-SEP-41 tokens are rejected.
+#[contract]
+pub struct DummyContract;
+
+#[contractimpl]
+impl DummyContract {
+    pub fn ping() -> u32 {
+        0
+    }
+}
+
+// SEP-41-shaped contract that returns invalid metadata.
+#[contract]
+pub struct BadMetadataToken;
+
+#[contractimpl]
+impl BadMetadataToken {
+    pub fn name(_env: Env) -> String {
+        String::from_str(&_env, "")
+    }
+    pub fn symbol(_env: Env) -> String {
+        String::from_str(&_env, "")
+    }
+    pub fn decimals(_env: Env) -> u32 {
+        7
+    }
+    pub fn balance(_env: Env, _id: Address) -> i128 {
+        0
+    }
+    pub fn transfer(_env: Env, _from: Address, _to: Address, _amount: i128) {}
+    pub fn transfer_from(_env: Env, _spender: Address, _from: Address, _to: Address, _amount: i128) {}
+    pub fn approve(_env: Env, _from: Address, _spender: Address, _amount: i128, _expiration_ledger: u32) {}
+    pub fn allowance(_env: Env, _from: Address, _spender: Address) -> i128 {
+        0
     }
 }

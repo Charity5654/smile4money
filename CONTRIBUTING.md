@@ -42,10 +42,22 @@ cargo build --target wasm32-unknown-unknown --release
 cargo test
 ```
 
-Run lints before opening a PR:
+Run formatters and lints before opening a PR:
 
 ```bash
+cargo fmt --all
+cargo fmt --all --check
 cargo clippy -- -D warnings
+
+cd apps/frontend
+npm ci
+npm run format
+npm run format:check
+
+cd ../backend
+npm ci
+npm run format
+npm run format:check
 ```
 
 ## Branch Naming
@@ -88,6 +100,8 @@ refactor: move shared deps to workspace-level Cargo.toml
 Before submitting a PR, confirm:
 
 - [ ] `cargo test` passes
+- [ ] `cargo fmt --all --check` passes
+- [ ] `npm run format:check` passes in both `apps/frontend` and `apps/backend`
 - [ ] `cargo clippy -- -D warnings` passes
 - [ ] Branch is up to date with `master`
 - [ ] PR title is under 70 characters
@@ -208,6 +222,30 @@ git ls-remote https://github.com/<owner>/<repo>.git refs/tags/<tag>
 
 ---
 
+## Dependency Pinning Policy
+
+Every entry in `apps/backend/package.json`'s `dependencies` (not `devDependencies`) **must** be an exact version string — no `^` or `~` ranges. A caret/tilde range lets `npm install` pull in an unreviewed minor or patch upgrade, which can introduce a breaking change or a newly-disclosed vulnerability without anyone looking at it first.
+
+```json
+// ✅ Correct — exact version
+"cors": "2.8.6"
+
+// ❌ Incorrect — caret range allows automatic minor/patch upgrades
+"cors": "^2.8.6"
+```
+
+`devDependencies` (build tooling, test frameworks, type stubs) are not covered by this policy — those don't ship in the deployed backend, so a caret range there is a normal, low-risk convenience.
+
+CI enforces this: the `backend` job in `.github/workflows/ci.yml` fails the build if any `dependencies` entry starts with `^` or `~`.
+
+When adding or bumping a production dependency:
+
+1. Add/update it in `package.json` with the exact version you tested against.
+2. Run `npm install` in `apps/backend` to regenerate `package-lock.json`.
+3. Commit both files together.
+
+---
+
 ## Branch Protection Rules
 
 The `master` branch is protected. The following rules are enforced for all pull requests:
@@ -227,6 +265,7 @@ All of the jobs below must pass before a PR can be merged:
 | WASM build | `Build` |
 | environments.toml valid | `Validate environments.toml` |
 | Frontend type-check / lint / tests | `Frontend` |
+| Backend build (type-check) / tests | `Backend` |
 
 ### Required Reviewers
 

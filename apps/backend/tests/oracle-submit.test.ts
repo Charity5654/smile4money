@@ -1,25 +1,29 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, beforeAll, afterAll, afterEach } from 'vitest';
 import {
   loadRetryConfig,
   calculateBackoffDelay,
   submitWithRetry,
   retryDlqEntry,
   submitWithIdempotence,
+  validateResultSubmission,
   type RetryConfig,
   type OracleSubmission,
+  type ResultValidationContext,
 } from '../src/services/oracle-submit.js';
-import { listDlqEntries, removeDlqEntry } from '../src/queue.js';
+import { initializeQueue, closeQueue, listDlqEntries, removeDlqEntry } from '../src/queue.js';
 
+beforeAll(async () => { process.env.QUEUE_STORE = 'memory'; await initializeQueue(); });
+afterAll(async () => { await closeQueue(); });
+afterEach(() => { vi.useRealTimers(); });
 // Clear DLQ between tests
-function clearDlq() {
-  for (const entry of listDlqEntries()) {
-    removeDlqEntry(entry.id);
+async function clearDlq() {
+  for (const entry of await listDlqEntries()) {
+    await removeDlqEntry(entry.id);
   }
 }
 
-beforeEach(() => {
-  clearDlq();
-  vi.useFakeTimers();
+beforeEach(async () => {
+  await clearDlq();
 });
 
 describe('loadRetryConfig', () => {
@@ -132,6 +136,7 @@ describe('submitWithRetry', () => {
   });
 
   it('respects exponential backoff timing', async () => {
+    vi.useFakeTimers();
     const handler = vi
       .fn()
       .mockRejectedValueOnce(new Error('err'))
@@ -141,18 +146,20 @@ describe('submitWithRetry', () => {
 
     // Verify delays match exponential backoff
     const delay1 = calculateBackoffDelay(0, config); // 100ms
+    await vi.advanceTimersByTimeAsync(0);
     expect(vi.getTimerCount()).toBe(1);
-    vi.advanceTimersByTime(delay1);
+    await vi.advanceTimersByTimeAsync(delay1);
     
     await promise;
     expect(handler).toHaveBeenCalledTimes(2);
   });
 
-  it('increases attempt count on retries', async () => {
+  it('exhausts submission attempts before initializing the DLQ retry counter', async () => {
     const handler = vi.fn().mockRejectedValue(new Error('err'));
     const result = await submitWithRetry(submission, handler, config);
 
-    expect(result?.attempts).toBe(config.maxRetries + 1);
+    expect(handler).toHaveBeenCalledTimes(config.maxRetries + 1);
+    expect(result?.attempts).toBe(0);
   });
 
   it('preserves submission details in DLQ entry', async () => {
@@ -160,7 +167,7 @@ describe('submitWithRetry', () => {
     const result = await submitWithRetry(submission, handler, config);
 
     expect(result?.payload).toEqual(submission);
-    const dlqEntries = listDlqEntries();
+    const dlqEntries = await listDlqEntries();
     expect(dlqEntries[0].payload).toEqual(submission);
   });
 });
@@ -185,7 +192,7 @@ describe('retryDlqEntry', () => {
     })();
 
     expect(dlqEntry).toBeDefined();
-    expect(listDlqEntries()).toHaveLength(1);
+    expect(await listDlqEntries()).toHaveLength(1);
 
     // Retry the entry
     const handler = vi.fn().mockResolvedValue(undefined);
@@ -213,14 +220,14 @@ describe('retryDlqEntry', () => {
       return await submitWithRetry(submission, handler, config);
     })();
 
-    expect(listDlqEntries()).toHaveLength(1);
+    expect(await listDlqEntries()).toHaveLength(1);
 
     // Retry fails
     const handler = vi.fn().mockRejectedValue(new Error('still failing'));
     const success = await retryDlqEntry(dlqEntry!, handler);
 
     expect(success).toBe(false);
-    expect(listDlqEntries()).toHaveLength(1);
+    expect(await listDlqEntries()).toHaveLength(1);
   });
 
   it('returns false when handler throws', async () => {
@@ -325,7 +332,7 @@ describe('submitWithIdempotence', () => {
     // Should write to DLQ after retries exhausted
     expect(result).toBeDefined();
     expect(result?.payload).toEqual(submission);
-    expect(listDlqEntries()).toHaveLength(1);
+    expect(await listDlqEntries()).toHaveLength(1);
   });
 
   it('handles idempotent race condition: result exists mid-retry', async () => {
@@ -400,5 +407,118 @@ describe('submitWithIdempotence', () => {
 
       expect(existenceChecker).toHaveBeenCalledWith(sub.matchId);
     }
+  });
+});
+
+describe('validateResultSubmission', () => {
+  const registeredOracle = 'GORACLE1234567890ABCDEFGHIJKLMNOPQRSTUVWXYZ234567890';
+  const now = 1_700_000_000_000;
+  const matchCreatedAt = now - 60_000;
+
+  function makeContext(overrides: Partial<ResultValidationContext> = {}): ResultValidationContext {
+    return {
+      registeredOracle,
+      signer: registeredOracle,
+      now,
+      matchCreatedAt,
+      matchStatus: 'InProgress',
+      usedNonces: new Set<string>(),
+      ...overrides,
+    };
+  }
+
+  function makeSubmission(overrides: Partial<OracleSubmission> = {}): OracleSubmission {
+    return {
+      matchId: 42,
+      gameId: 'lichess_abc123',
+      result: 'Player1Wins',
+      nonce: 'nonce-1',
+      timestamp: now - 1_000,
+      ...overrides,
+    };
+  }
+
+  it('accepts a valid submission', () => {
+    const outcome = validateResultSubmission(makeSubmission(), makeContext());
+    expect(outcome.ok).toBe(true);
+  });
+
+  it('rejects a duplicate nonce as a replay', () => {
+    const context = makeContext({ usedNonces: new Set(['nonce-1']) });
+    const outcome = validateResultSubmission(makeSubmission(), context);
+
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) {
+      expect(outcome.code).toBe('REPLAY_DETECTED');
+      expect(outcome.message.toLowerCase()).toContain('replay');
+    }
+  });
+
+  it('rejects a submission from a non-oracle signer', () => {
+    const context = makeContext({ signer: 'GATTACKER000000000000000000000000000000000000000000000000' });
+    const outcome = validateResultSubmission(makeSubmission(), context);
+
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) {
+      expect(outcome.code).toBe('UNAUTHORIZED_ORACLE');
+      expect(outcome.message.toLowerCase()).toContain('authoriz');
+    }
+  });
+
+  it('rejects a future timestamp', () => {
+    const context = makeContext();
+    const outcome = validateResultSubmission(
+      makeSubmission({ timestamp: now + 10_000 }),
+      context
+    );
+
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) {
+      expect(outcome.code).toBe('INVALID_TIMESTAMP');
+      expect(outcome.message.toLowerCase()).toContain('timestamp');
+    }
+  });
+
+  it('rejects a timestamp before match creation', () => {
+    const context = makeContext();
+    const outcome = validateResultSubmission(
+      makeSubmission({ timestamp: matchCreatedAt - 1 }),
+      context
+    );
+
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) {
+      expect(outcome.code).toBe('INVALID_TIMESTAMP');
+    }
+  });
+
+  it('rejects a submission for an already completed match', () => {
+    const context = makeContext({ matchStatus: 'Completed' });
+    const outcome = validateResultSubmission(makeSubmission(), context);
+
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) {
+      expect(outcome.code).toBe('MATCH_ALREADY_COMPLETED');
+      expect(outcome.message.toLowerCase()).toContain('completed');
+    }
+  });
+
+  it('does not write non-retryable validation failures to the DLQ', async () => {
+    const config: RetryConfig = { maxRetries: 2, baseDelayMs: 100, maxDelayMs: 1000 };
+    const context = makeContext({ usedNonces: new Set(['nonce-1']) });
+    const handler = vi.fn().mockResolvedValue(undefined);
+
+    const result = await submitWithIdempotence(
+      makeSubmission(),
+      handler,
+      vi.fn().mockResolvedValue(false),
+      config,
+      context
+    );
+
+    expect(result).toBeDefined();
+    expect(result?.failureReason.toLowerCase()).toContain('replay');
+    expect(handler).not.toHaveBeenCalled();
+    expect(await listDlqEntries()).toHaveLength(0);
   });
 });

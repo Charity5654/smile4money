@@ -50,6 +50,8 @@ Each environment requires a `.env` file derived from `.env.example`. The file is
 ```
 STELLAR_NETWORK=<testnet|mainnet|...>
 STELLAR_RPC_URL=<rpc endpoint>
+STELLAR_RPC_POOL_SIZE=<maximum concurrent RPC sockets, default 10>
+STELLAR_RPC_KEEP_ALIVE_TIMEOUT_MS=<keep-alive interval in milliseconds, default 5000>
 CONTRACT_ESCROW=<deployed contract id>
 CONTRACT_ORACLE=<deployed contract id>
 LICHESS_API_TOKEN=<token>
@@ -134,6 +136,13 @@ Before any mainnet deployment:
 
 ---
 
+### 4.4 Storage, status and API contract
+
+- **Storage capacity:** database size and free-space alarms, thresholds and safe cleanup are in [storage-capacity.md](storage-capacity.md).
+- **Live restore:** restoring the queue database while the worker runs is in [live-restore.md](live-restore.md).
+- **Status page:** the public `GET /status` endpoint, its components and the incident update procedure are in [status-page.md](status-page.md).
+- **API contract:** the OpenAPI contract, versioning and deprecation rules, and the CI breaking-change check are in [api-compatibility.md](api-compatibility.md).
+
 ## 5. Security Scanning
 
 **File:** `.github/workflows/audit.yml`  
@@ -184,11 +193,74 @@ All secrets are managed through GitHub Actions Secrets. No secret values are eve
 - `Cargo.lock` is committed and kept up to date. Do not add `Cargo.lock` to `.gitignore`.
 - When updating a dependency, run the full CI suite locally before pushing.
 
+### GitHub Actions pinning
+
+Every third-party action in `.github/workflows/` must use a full 40-character
+commit SHA rather than a mutable tag or branch. The `action-pins` job in
+`.github/workflows/ci.yml` runs `scripts/check-github-action-pins.sh` on every
+push and pull request and rejects any unpinned reference. Local actions are
+allowed to use a relative path.
+
+Dependabot checks GitHub Actions weekly and opens update pull requests. Review
+the referenced commit and its release notes before merging; update the version
+comment beside the SHA when the action release changes. If an urgent security
+update is needed, update the SHA in a dedicated pull request and run the full
+CI suite before merging.
+
 ---
 
 ## 8. Observability
 
-No monitoring or alerting is currently configured. This is acceptable for testnet but must be addressed before mainnet launch.
+Contract event indexing and Oracle health monitoring are not yet configured. This is acceptable for testnet but must be addressed before mainnet launch. Queue monitoring and stall detection are described below.
+
+### 8.1 Trace context propagation
+
+Every HTTP request receives a trace ID. The backend continues a valid
+`traceparent` when supplied, otherwise it continues a valid `X-Trace-ID` or
+generates a new ID. Responses include `X-Trace-ID`; W3C `traceparent` and
+`tracestate` are also propagated where applicable. Downstream HTTP requests
+receive these trace headers, and structured logs include the ID as `trace_id`.
+Search logs by `trace_id` to follow a request across backend operations and
+downstream calls.
+
+### Queue monitoring metrics
+
+The queue worker exposes the following metrics for monitoring:
+
+| Metric | Description |
+|--------|-------------|
+| Queue depth | Number of entries currently waiting in the queue |
+| Oldest entry age | Age of the oldest entry still in the queue |
+| Success rate | Ratio of successfully processed entries to total processed entries |
+
+Metrics are refreshed continuously on a fixed interval so that dashboards and alerts always reflect near-current queue state.
+
+### Queue stall detection
+
+Progress is tracked per interval (entries processed in each interval). Stall detection compares consecutive intervals: if an interval shows no progress relative to the previous interval, the queue is considered stalled. On stall:
+
+- An alert is sent to the on-call channel.
+- The stall is logged with the interval details for later diagnosis.
+Monitoring and alerting are partially in place. The backend now runs a periodic SQLite integrity check, tracks its schema version through the migration framework, and has a documented disaster-recovery runbook with a quarterly recovery drill. Contract event indexing, Oracle uptime monitoring and post-deploy smoke tests remain outstanding and must be addressed before mainnet launch.
+
+### Database integrity checks (#2202)
+
+- A scheduled job runs `PRAGMA integrity_check` against the SQLite database on a fixed interval.
+- Each run records its result (timestamp, outcome, and any reported errors) so the history can be inspected.
+- When the check is enabled, the latest result is surfaced on the backend `/health` and `/status` endpoints.
+- A failed check is logged and raises an alert; treat any failure as an incident and follow the recovery runbook (§8.1).
+
+### Schema migrations (#2204)
+
+- Schema changes are applied through a versioned migration framework; migrations are ordered, tracked, and recorded in a schema-version table.
+- The current schema version is tracked and reported alongside the integrity-check result on `/health` and `/status`.
+- Rollback is supported by reverting to the previous migration version; see the runbook for the procedure.
+
+### Disaster recovery (#2205)
+
+- Recovery procedures are documented in the runbook (see [live-restore.md](live-restore.md) and [storage-capacity.md](storage-capacity.md) for related restore and capacity guidance).
+- **Recovery time objective (RTO):** 30 minutes.
+- Recovery is tested quarterly via a documented drill; drill outcomes and any runbook corrections are recorded.
 
 ### Planned work (pre-mainnet)
 
@@ -265,6 +337,7 @@ These items are not yet implemented and represent the next infrastructure work t
 | Medium | Contract event indexer | Index on-chain events for frontend and monitoring use |
 | Medium | Oracle health monitoring | Uptime check with alerting |
 | Medium | `audit.toml` baseline | Document any intentional advisory ignores |
+| Medium | Recovery drill schedule | Automate the quarterly recovery drill and record results |
 | Low | Futurenet workflow | Optional; only needed when testing against upcoming protocol changes |
 
 ---

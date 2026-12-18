@@ -1,96 +1,84 @@
 import { Router } from 'express';
-import { RateLimitStore, createRateLimitMiddleware } from '../middleware/rate-limit.js';
-import { fetchLichessResult, GameNotFoundError } from '../fetchers/lichess.js';
-import { fetchChessDotComResult } from '../fetchers/chessdotcom.js';
+import { createRateLimitStore, createRateLimitMiddleware } from '../middleware/rate-limit.js';
+import { validateGameInput, validateGame } from '../services/validate-game-service.js';
+import {
+  ErrorCode,
+  errorEnvelope,
+  statusToErrorCode,
+  userFacingErrorMessage,
+} from '../errors/errorResponse.js';
 
 const router = Router();
 
-// Rate limiter: 100 requests per 60 seconds per IP
-const rateLimitStore = new RateLimitStore(100, 60 * 1000, 100);
+// Rate limiter: 100 requests per 60 seconds per IP. Backend (in-memory vs.
+// shared SQLite) is chosen by RATE_LIMIT_STORE (#1723) — see
+// middleware/rate-limit.ts#createRateLimitStore.
+const rateLimitStore = await createRateLimitStore(100, 60 * 1000, 100);
 router.use(createRateLimitMiddleware(rateLimitStore));
-
-interface ValidateGameResponse {
-  valid: boolean;
-  platform: string;
-  gameId: string;
-  status?: string;
-  whitePlayer?: string;
-  blackPlayer?: string;
-  result?: string | null;
-  message?: string;
-}
 
 router.post('/', async (req, res) => {
   const payload = req.body;
 
   if (!payload || typeof payload !== 'object') {
-    return res.status(400).json({ error: 'Request body must be JSON' });
+    return res.status(400).json(errorEnvelope(ErrorCode.VALIDATION_ERROR, 'Request body must be JSON'));
   }
 
-  const { gameId, platform, username } = payload;
-
-  if (!gameId || typeof gameId !== 'string' || gameId.length === 0) {
-    return res.status(400).json({ error: 'gameId is required' });
+  const inputError = validateGameInput(payload);
+  if (inputError) {
+    return res.status(400).json(errorEnvelope(ErrorCode.VALIDATION_ERROR, inputError));
   }
 
-  if (gameId.length >= 512) {
-    return res.status(400).json({ error: 'gameId is too long' });
-  }
+  const result = await validateGame({
+    gameId: payload.gameId,
+    platform: payload.platform,
+    username: typeof payload.username === 'string' ? payload.username : undefined,
+  });
 
-  if (!platform || (platform !== 'lichess' && platform !== 'chessdotcom')) {
-    return res.status(400).json({ error: 'platform must be lichess or chessdotcom' });
-  }
-
-  try {
-    let response: ValidateGameResponse;
-
-    if (platform === 'lichess') {
-      const result = await fetchLichessResult(gameId);
-      response = {
-        valid: true,
-        platform: 'lichess',
-        gameId: result.gameId,
-        status: result.status,
-        whitePlayer: result.whitePlayer,
-        blackPlayer: result.blackPlayer,
-        result: result.result,
-      };
-    } else {
-      if (!username || typeof username !== 'string' || username.length === 0) {
-        return res.status(400).json({
-          error: 'username is required for chessdotcom validation to look up game archives',
-        });
-      }
-      const result = await fetchChessDotComResult(username, gameId);
-      response = {
-        valid: true,
-        platform: 'chessdotcom',
-        gameId: result.gameId,
-        status: result.status,
-        whitePlayer: result.whitePlayer,
-        blackPlayer: result.blackPlayer,
-        result: result.result,
-      };
-    }
-
-    return res.status(200).json(response);
-  } catch (error) {
-    if (error instanceof GameNotFoundError) {
-      return res.status(404).json({
-        valid: false,
-        platform,
-        gameId,
-        message: error.message,
-      });
-    }
-    const message = error instanceof Error ? error.message : 'Unknown error';
-    return res.status(500).json({
-      valid: false,
-      platform,
-      gameId,
-      message: `Validation failed: ${message}`,
+  if (!result.ok) {
+    // This endpoint's failure body carries rich domain context
+    // (valid/platform/gameId/legacyError) that existing consumers rely on,
+    // so that shape is preserved; `error` is added alongside it, as the
+    // standard { code, message } object (#50), rather than the old bare
+    // string previously found under the same key.
+    const message =
+      result.status >= 500
+        ? userFacingErrorMessage(result.status)
+        : result.message ?? result.error ?? 'Game validation failed';
+    return res.status(result.status).json({
+      valid: result.valid ?? false,
+      platform: result.platform ?? payload.platform,
+      gameId: result.gameId ?? payload.gameId,
+      ...(result.message || result.status >= 500 ? { message } : {}),
+      ...('stale' in result
+        ? {
+            stale: result.stale,
+            ...(result.stale ? { cacheAgeMs: result.cacheAgeMs } : {}),
+          }
+        : {}),
+      // Machine-readable eligibility rejections (#110), when the game exists
+      // but cannot be wagered on.
+      ...('rejections' in result ? { rejections: result.rejections } : {}),
+      // Provider failover (#2111): when primary and alternate providers
+      // disagree, the result is flagged for manual review rather than
+      // silently trusting either source.
+      ...('conflict' in result && result.conflict
+        ? { conflict: true, requiresReview: true }
+        : {}),
+      error: errorEnvelope(statusToErrorCode(result.status), message).error,
     });
   }
+
+  return res.status(200).json({
+    valid: result.valid,
+    platform: result.platform,
+    gameId: result.gameId,
+    stale: result.stale,
+    ...(result.stale ? { cacheAgeMs: result.cacheAgeMs } : {}),
+    status: result.status,
+    whitePlayer: result.whitePlayer,
+    blackPlayer: result.blackPlayer,
+    result: result.result,
+  });
 });
 
 export default router;

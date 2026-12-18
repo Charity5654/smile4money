@@ -7,19 +7,34 @@ import {
   updateDlqEntry,
   initializeQueue,
   closeQueue,
+  resolveQueueStoreType,
+  parseDlqTtlDays,
+  evictExpiredDlqEntries,
+  replayDlqEntry,
+  getQueueMetrics,
+  startStallDetector,
   type DlqEntry,
 } from "../src/queue.js";
 import { resetCircuitBreaker } from "../src/services/circuit-breaker.js";
 
-// Reset the in-memory store between tests by removing all entries
-function clearDlq() {
-  for (const entry of listDlqEntries()) {
-    removeDlqEntry(entry.id);
+// Reset the in-memory store between tests by removing all entries.
+// listDlqEntries/removeDlqEntry are async, and the queue store is not
+// initialized yet the first time this outer beforeEach runs (that happens in
+// the describe-level beforeEach below, which runs after this one) -- so this
+// swallows the "not initialized" error rather than failing every test.
+async function clearDlq() {
+  try {
+    const entries = await listDlqEntries();
+    for (const entry of entries) {
+      await removeDlqEntry(entry.id);
+    }
+  } catch {
+    // Queue store not initialized yet for this test group -- nothing to clear.
   }
 }
 
-beforeEach(() => {
-  clearDlq();
+beforeEach(async () => {
+  await clearDlq();
   resetCircuitBreaker();
   vi.useFakeTimers();
 });
@@ -27,12 +42,6 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers();
 });
-
-describe("writeToDlq", () => {
-  it("adds an entry to the DLQ", () => {
-    writeToDlq({ matchId: 1 }, "RPC timeout");
-    expect(listDlqEntries()).toHaveLength(1);
-  });
 
 describe('Persistent Queue System', () => {
   beforeEach(async () => {
@@ -130,7 +139,11 @@ describe('Persistent Queue System', () => {
       expect(await listDlqEntries()).toHaveLength(1);
     });
 
-    await vi.advanceTimersByTimeAsync(1000);
+    it('removes only the specified entry when multiple exist', async () => {
+      const entry1 = await writeToDlq({ matchId: 1 }, 'err1');
+      const entry2 = await writeToDlq({ matchId: 2 }, 'err2');
+
+      await vi.advanceTimersByTimeAsync(1000);
 
       await removeDlqEntry(entry1.id);
 
@@ -161,7 +174,7 @@ describe('Persistent Queue System', () => {
       const entry = await writeToDlq({}, 'test');
       const timestamp = Date.now();
 
-    await vi.advanceTimersByTimeAsync(1000);
+      await updateDlqEntry(entry.id, { attempts: 5, lastAttemptAt: timestamp });
 
       const updated = (await listDlqEntries())[0];
       expect(updated.attempts).toBe(5);
@@ -222,7 +235,10 @@ describe('Persistent Queue System', () => {
       }
     });
 
-    await vi.advanceTimersByTimeAsync(1000);
+    it('increments attempts count across multiple retry cycles', async () => {
+      await writeToDlq({ matchId: 1 }, 'test');
+      const handler = vi.fn().mockRejectedValue(new Error('still failing'));
+      const stop = startRetryWorker(handler, 1000);
 
       try {
         await vi.advanceTimersByTimeAsync(1000);
@@ -335,6 +351,280 @@ describe('Persistent Queue System', () => {
     });
   });
 
+  describe('Queue monitoring metrics (#2179)', () => {
+    it('reports queue depth reflecting the number of entries', async () => {
+      expect((await getQueueMetrics()).depth).toBe(0);
+
+      await writeToDlq({ matchId: 1 }, 'err1');
+      await writeToDlq({ matchId: 2 }, 'err2');
+      await writeToDlq({ matchId: 3 }, 'err3');
+
+      expect((await getQueueMetrics()).depth).toBe(3);
+
+      const [first] = await listDlqEntries();
+      await removeDlqEntry(first.id);
+
+      expect((await getQueueMetrics()).depth).toBe(2);
+    });
+
+    it('reports the age of the oldest entry', async () => {
+      const DAY_MS = 24 * 60 * 60 * 1000;
+      const oldEntry = await writeToDlq({ matchId: 1 }, 'old');
+      await writeToDlq({ matchId: 2 }, 'new');
+
+      await updateDlqEntry(oldEntry.id, { createdAt: Date.now() - 2 * DAY_MS });
+
+      const metrics = await getQueueMetrics();
+      expect(metrics.oldestEntryAgeMs).toBeGreaterThanOrEqual(2 * DAY_MS);
+    });
+
+    it('reports zero oldest entry age when the queue is empty', async () => {
+      const metrics = await getQueueMetrics();
+      expect(metrics.depth).toBe(0);
+      expect(metrics.oldestEntryAgeMs).toBe(0);
+    });
+
+    it('tracks success rate after successful and failed retries', async () => {
+      await writeToDlq({ matchId: 1 }, 'err1');
+      await writeToDlq({ matchId: 2 }, 'err2');
+
+      let callCount = 0;
+      const handler = vi.fn().mockImplementation(async () => {
+        callCount++;
+        if (callCount === 1) {
+          throw new Error('first fails');
+        }
+      });
+
+      const stop = startRetryWorker(handler, 1000);
+
+      try {
+        await vi.advanceTimersByTimeAsync(1000);
+
+        const metrics = await getQueueMetrics();
+        // One success, one failure => 50% success rate
+        expect(metrics.successRate).toBeCloseTo(0.5, 5);
+      } finally {
+        stop();
+      }
+    });
+
+    it('reports a success rate of 1 when all retries succeed', async () => {
+      await writeToDlq({ matchId: 1 }, 'err1');
+      await writeToDlq({ matchId: 2 }, 'err2');
+
+      const handler = vi.fn().mockResolvedValue(undefined);
+      const stop = startRetryWorker(handler, 1000);
+
+      try {
+        await vi.advanceTimersByTimeAsync(1000);
+        const metrics = await getQueueMetrics();
+        expect(metrics.successRate).toBe(1);
+      } finally {
+        stop();
+      }
+    });
+
+    it('reports a success rate of 0 when all retries fail', async () => {
+      await writeToDlq({ matchId: 1 }, 'err1');
+
+      const handler = vi.fn().mockRejectedValue(new Error('always fails'));
+      const stop = startRetryWorker(handler, 1000);
+
+      try {
+        await vi.advanceTimersByTimeAsync(1000);
+        const metrics = await getQueueMetrics();
+        expect(metrics.successRate).toBe(0);
+      } finally {
+        stop();
+      }
+    });
+
+    it('updates metrics continuously as the queue changes', async () => {
+      const first = await getQueueMetrics();
+      expect(first.depth).toBe(0);
+
+      await writeToDlq({ matchId: 1 }, 'err1');
+      const second = await getQueueMetrics();
+      expect(second.depth).toBe(1);
+
+      await writeToDlq({ matchId: 2 }, 'err2');
+      const third = await getQueueMetrics();
+      expect(third.depth).toBe(2);
+
+      const [entry] = await listDlqEntries();
+      await removeDlqEntry(entry.id);
+      const fourth = await getQueueMetrics();
+      expect(fourth.depth).toBe(1);
+    });
+  });
+
+  describe('Queue replay mechanism (#2184)', () => {
+    it('replays a failed entry and reprocesses it as new', async () => {
+      const entry = await writeToDlq({ matchId: 1 }, 'initial failure');
+      await updateDlqEntry(entry.id, { attempts: 3, lastAttemptAt: Date.now() });
+
+      const handler = vi.fn().mockResolvedValue(undefined);
+      const result = await replayDlqEntry(entry.id, handler);
+
+      expect(result.success).toBe(true);
+      expect(handler).toHaveBeenCalledTimes(1);
+      expect(handler).toHaveBeenCalledWith(
+        expect.objectContaining({ id: entry.id, payload: { matchId: 1 } })
+      );
+
+      // Entry reprocessed successfully => removed from queue
+      expect(await listDlqEntries()).toHaveLength(0);
+    });
+
+    it('tracks the replay result when the replay fails', async () => {
+      const entry = await writeToDlq({ matchId: 1 }, 'initial failure');
+
+      const handler = vi.fn().mockRejectedValue(new Error('replay failed'));
+      const result = await replayDlqEntry(entry.id, handler);
+
+      expect(result.success).toBe(false);
+      expect(result.error).toBeDefined();
+
+      // Entry remains in the queue after a failed replay
+      const entries = await listDlqEntries();
+      expect(entries).toHaveLength(1);
+      expect(entries[0].id).toBe(entry.id);
+    });
+
+    it('records replay metadata on the entry', async () => {
+      const entry = await writeToDlq({ matchId: 1 }, 'initial failure');
+
+      const handler = vi.fn().mockRejectedValue(new Error('replay failed'));
+      await replayDlqEntry(entry.id, handler);
+
+      const [updated] = await listDlqEntries();
+      expect(updated.lastReplayAt).toBeGreaterThan(0);
+      expect(updated.replayCount).toBe(1);
+    });
+
+    it('returns not-found when the entry does not exist', async () => {
+      const handler = vi.fn().mockResolvedValue(undefined);
+      const result = await replayDlqEntry('nonexistent-id', handler);
+
+      expect(result.success).toBe(false);
+      expect(result.reason).toBe('not_found');
+      expect(handler).not.toHaveBeenCalled();
+    });
+
+    it('rejects replay of entries that are not in a failed state', async () => {
+      const entry = await writeToDlq({ matchId: 1 }, 'initial failure');
+      // A freshly written entry has not failed a retry yet (attempts === 0)
+      const handler = vi.fn().mockResolvedValue(undefined);
+      const result = await replayDlqEntry(entry.id, handler);
+
+      expect(result.success).toBe(false);
+      expect(result.reason).toBe('not_failed');
+      expect(handler).not.toHaveBeenCalled();
+    });
+
+    it('logs the replay attempt', async () => {
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+      const entry = await writeToDlq({ matchId: 1 }, 'initial failure');
+      await updateDlqEntry(entry.id, { attempts: 1 });
+
+      const handler = vi.fn().mockResolvedValue(undefined);
+      await replayDlqEntry(entry.id, handler);
+
+      const logged = logSpy.mock.calls.some((call) =>
+        call.some((arg) => typeof arg === 'string' && arg.toLowerCase().includes('replay'))
+      );
+      expect(logged).toBe(true);
+
+      logSpy.mockRestore();
+    });
+  });
+
+  describe('Queue stall detection (#2187)', () => {
+    it('logs a stall alert when the queue makes no progress across intervals', async () => {
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      // Stuck entries that never get processed (no worker running)
+      await writeToDlq({ matchId: 1 }, 'stuck');
+      await writeToDlq({ matchId: 2 }, 'stuck');
+
+      const onStall = vi.fn();
+      const stop = startStallDetector({ intervalMs: 1000, onStall });
+
+      try {
+        // First interval establishes a baseline
+        await vi.advanceTimersByTimeAsync(1000);
+        // Second interval: no progress => stall detected
+        await vi.advanceTimersByTimeAsync(1000);
+
+        expect(onStall).toHaveBeenCalled();
+
+        const stallLogged = [...logSpy.mock.calls, ...warnSpy.mock.calls].some((call) =>
+          call.some((arg) => typeof arg === 'string' && arg.toLowerCase().includes('stall'))
+        );
+        expect(stallLogged).toBe(true);
+      } finally {
+        stop();
+        logSpy.mockRestore();
+        warnSpy.mockRestore();
+      }
+    });
+
+    it('does not alert when the queue is making progress', async () => {
+      const onStall = vi.fn();
+      const stop = startStallDetector({ intervalMs: 1000, onStall });
+
+      try {
+        // Progress: entries are added and removed between intervals
+        await writeToDlq({ matchId: 1 }, 'err');
+        await vi.advanceTimersByTimeAsync(1000);
+
+        const [entry] = await listDlqEntries();
+        await removeDlqEntry(entry.id);
+        await vi.advanceTimersByTimeAsync(1000);
+
+        await writeToDlq({ matchId: 2 }, 'err');
+        await vi.advanceTimersByTimeAsync(1000);
+
+        expect(onStall).not.toHaveBeenCalled();
+      } finally {
+        stop();
+      }
+    });
+
+    it('compares progress between consecutive intervals', async () => {
+      const onStall = vi.fn();
+      const stop = startStallDetector({ intervalMs: 1000, onStall });
+
+      try {
+        // Interval 1: progress (entry added)
+        await writeToDlq({ matchId: 1 }, 'err');
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(onStall).not.toHaveBeenCalled();
+
+        // Interval 2: no progress => stall
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(onStall).toHaveBeenCalledTimes(1);
+      } finally {
+        stop();
+      }
+    });
+
+    it('stops detecting stalls after cleanup', async () => {
+      const onStall = vi.fn();
+      const stop = startStallDetector({ intervalMs: 1000, onStall });
+
+      await writeToDlq({ matchId: 1 }, 'stuck');
+      await vi.advanceTimersByTimeAsync(1000);
+
+      stop();
+
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(onStall).not.toHaveBeenCalled();
+    });
+  });
+
   describe('Integration scenarios', () => {
     it('survives complete workflow: add, retry fail, retry succeed', async () => {
       const payload = { matchId: 123, gameId: 'game-456' };
@@ -387,10 +677,10 @@ describe('Persistent Queue System', () => {
 
       try {
         await vi.advanceTimersByTimeAsync(1000);
-
-    await vi.advanceTimersByTimeAsync(2000);
-
-      stop();
+        await vi.advanceTimersByTimeAsync(2000);
+      } finally {
+        stop();
+      }
     });
   });
 
@@ -481,5 +771,181 @@ describe('Persistent Queue System', () => {
       // Non-RPC errors should not affect circuit breaker
       stop();
     });
+  });
+
+  describe('DLQ TTL eviction (#36)', () => {
+    const DAY_MS = 24 * 60 * 60 * 1000;
+
+    afterEach(() => {
+      delete process.env.DLQ_TTL_DAYS;
+    });
+
+    it('evicts only entries older than the TTL', async () => {
+      const oldEntry = await writeToDlq({ matchId: 1 }, 'old failure');
+      const newEntry = await writeToDlq({ matchId: 2 }, 'recent failure');
+
+      await updateDlqEntry(oldEntry.id, { createdAt: Date.now() - 8 * DAY_MS });
+      await updateDlqEntry(newEntry.id, { createdAt: Date.now() - 1 * DAY_MS });
+
+      const deletedCount = await evictExpiredDlqEntries(7);
+      expect(deletedCount).toBe(1);
+
+      const remaining = await listDlqEntries();
+      expect(remaining).toHaveLength(1);
+      expect(remaining[0].id).toBe(newEntry.id);
+    });
+
+    it('evicts nothing when all entries are within the TTL', async () => {
+      await writeToDlq({ matchId: 1 }, 'recent failure');
+
+      const deletedCount = await evictExpiredDlqEntries(7);
+      expect(deletedCount).toBe(0);
+      expect(await listDlqEntries()).toHaveLength(1);
+    });
+
+    it('uses DLQ_TTL_DAYS from the environment when no ttlDays argument is passed', async () => {
+      process.env.DLQ_TTL_DAYS = '1';
+
+      const oldEntry = await writeToDlq({ matchId: 1 }, 'old failure');
+      await updateDlqEntry(oldEntry.id, { createdAt: Date.now() - 2 * DAY_MS });
+
+      const deletedCount = await evictExpiredDlqEntries();
+      expect(deletedCount).toBe(1);
+    });
+
+    it('evicts multiple expired entries in a single pass', async () => {
+      const e1 = await writeToDlq({ matchId: 1 }, 'old 1');
+      const e2 = await writeToDlq({ matchId: 2 }, 'old 2');
+      const e3 = await writeToDlq({ matchId: 3 }, 'recent');
+
+      await updateDlqEntry(e1.id, { createdAt: Date.now() - 10 * DAY_MS });
+      await updateDlqEntry(e2.id, { createdAt: Date.now() - 9 * DAY_MS });
+      await updateDlqEntry(e3.id, { createdAt: Date.now() - 1 * DAY_MS });
+
+      const deletedCount = await evictExpiredDlqEntries(7);
+      expect(deletedCount).toBe(2);
+
+      const remaining = await listDlqEntries();
+      expect(remaining).toHaveLength(1);
+      expect(remaining[0].id).toBe(e3.id);
+    });
+
+    it('returns 0 when the queue is empty', async () => {
+      const deletedCount = await evictExpiredDlqEntries(7);
+      expect(deletedCount).toBe(0);
+    });
+  });
+});
+
+describe('parseDlqTtlDays (#36)', () => {
+  it('returns the default (7) when unset', () => {
+    expect(parseDlqTtlDays(undefined)).toBe(7);
+  });
+
+  it('returns the default (7) when blank', () => {
+    expect(parseDlqTtlDays('   ')).toBe(7);
+  });
+
+  it('parses a valid positive number', () => {
+    expect(parseDlqTtlDays('14')).toBe(14);
+  });
+
+  it('falls back to the default for a non-numeric value', () => {
+    expect(parseDlqTtlDays('abc')).toBe(7);
+  });
+
+  it('falls back to the default for zero', () => {
+    expect(parseDlqTtlDays('0')).toBe(7);
+  });
+
+  it('falls back to the default for a negative value', () => {
+    expect(parseDlqTtlDays('-3')).toBe(7);
+  });
+});
+
+describe('resolveQueueStoreType (#35)', () => {
+  it('defaults to sqlite when QUEUE_STORE is unset', () => {
+    expect(resolveQueueStoreType(undefined, 'development')).toBe('sqlite');
+  });
+
+  it('resolves auto to sqlite', () => {
+    expect(resolveQueueStoreType('auto', 'development')).toBe('sqlite');
+  });
+
+  it('resolves sqlite to sqlite', () => {
+    expect(resolveQueueStoreType('sqlite', 'development')).toBe('sqlite');
+  });
+
+  it('resolves mongodb to sqlite (mongoose is not an installed dependency)', () => {
+    expect(resolveQueueStoreType('mongodb', 'development')).toBe('sqlite');
+  });
+
+  it('resolves memory to memory outside production', () => {
+    expect(resolveQueueStoreType('memory', 'development')).toBe('memory');
+    expect(resolveQueueStoreType('memory', 'test')).toBe('memory');
+    expect(resolveQueueStoreType('memory', undefined)).toBe('memory');
+  });
+
+  it('auto-corrects memory to sqlite in production', () => {
+    expect(resolveQueueStoreType('memory', 'production')).toBe('sqlite');
+  });
+});
+
+describe('Job priority levels (#2183)', () => {
+  beforeEach(async () => {
+    process.env.QUEUE_STORE = 'memory';
+    await initializeQueue();
+  });
+
+  afterEach(async () => {
+    await closeQueue();
+  });
+
+  it('defaults priority to medium when not specified', async () => {
+    const entry = await writeToDlq({ matchId: 1 }, 'rpc error');
+    expect(entry.priority).toBe('medium');
+  });
+
+  it('accepts high priority', async () => {
+    const entry = await writeToDlq({ matchId: 1 }, 'rpc error', 'high');
+    expect(entry.priority).toBe('high');
+  });
+
+  it('accepts low priority', async () => {
+    const entry = await writeToDlq({ matchId: 1 }, 'rpc error', 'low');
+    expect(entry.priority).toBe('low');
+  });
+
+  it('orders queue: high before medium before low', async () => {
+    // Insert in reverse priority order. Same createdAt is fine because
+    // priority takes precedence over insertion time.
+    const low  = await writeToDlq({ matchId: 1 }, 'err', 'low');
+    const med  = await writeToDlq({ matchId: 2 }, 'err', 'medium');
+    const high = await writeToDlq({ matchId: 3 }, 'err', 'high');
+
+    const entries = await listDlqEntries();
+    const ids = entries.map(e => e.id);
+    expect(ids.indexOf(high.id)).toBeLessThan(ids.indexOf(med.id));
+    expect(ids.indexOf(med.id)).toBeLessThan(ids.indexOf(low.id));
+  });
+
+  it('processes high-priority entries before lower-priority ones', async () => {
+    await writeToDlq({ step: 'low' },  'err', 'low');
+    await writeToDlq({ step: 'high' }, 'err', 'high');
+
+    const processed: string[] = [];
+    const handler = vi.fn().mockImplementation(async (entry: DlqEntry) => {
+      processed.push(entry.priority ?? 'medium');
+    });
+
+    const stop = startRetryWorker(handler, 100);
+    try {
+      await vi.advanceTimersByTimeAsync(100);
+    } finally {
+      stop();
+    }
+
+    expect(processed[0]).toBe('high');
+    expect(processed[1]).toBe('low');
   });
 });

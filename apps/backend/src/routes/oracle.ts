@@ -1,17 +1,85 @@
 import { Router } from 'express';
-import { matchStore } from '../store/index.js';
+import { matchStore, evidenceStore } from '../store/index.js';
 import { authenticate } from '../middleware/auth.js';
-import { fetchLichessResult, GameNotFoundError } from '../fetchers/lichess.js';
-import { fetchChessDotComResult } from '../fetchers/chessdotcom.js';
-import { verifyPlayerIdentities } from '../services/player-identity.js';
-import type { PlayerIdentityMap } from '../services/player-identity.js';
-import logger from '../logger.js';
+import { requirePermission, requireSignature } from '../middleware/permissions.js';
+import { Permission } from '../permissions.js';
+import { validateSubmitResultInput, verifyGameResult } from '../services/oracle-service.js';
+import { oracleConfigStore } from '../services/oracle-config.js';
+import { errorToHttpStatus } from '../errors/errorToHttpStatus.js';
+import {
+  errorEnvelope,
+  ErrorCode,
+  statusToErrorCode,
+  userFacingErrorMessage,
+} from '../errors/errorResponse.js';
 
 const router = Router();
 const store = matchStore;
 
 // Oracle endpoints require authentication
 router.use(authenticate);
+
+/**
+ * GET /api/oracle/config
+ *
+ * Read the current oracle runtime parameters (retry count, timeout, batch size).
+ */
+router.get('/config', (_req, res) => {
+  return res.status(200).json(oracleConfigStore.get());
+});
+
+/**
+ * PUT /api/oracle/config
+ *
+ * Update oracle runtime parameters without redeployment. All fields are
+ * optional; only the provided ones are validated and applied.
+ *
+ * Request body:
+ * ```json
+ * {
+ *   "retryCount": 3,
+ *   "timeoutMs": 5000,
+ *   "batchSize": 50
+ * }
+ * ```
+ */
+router.put('/config', (req, res) => {
+  const payload = req.body;
+
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return res.status(400).json(errorEnvelope(ErrorCode.VALIDATION_ERROR, 'Request body must be a JSON object'));
+  }
+
+  const fields = ['retryCount', 'timeoutMs', 'batchSize'] as const;
+  const updates: Partial<Record<(typeof fields)[number], number>> = {};
+
+  for (const field of fields) {
+    if (payload[field] === undefined) continue;
+    const value = payload[field];
+    if (typeof value !== 'number' || !Number.isInteger(value) || value <= 0) {
+      return res
+        .status(400)
+        .json(errorEnvelope(ErrorCode.VALIDATION_ERROR, `${field} must be a positive integer`));
+    }
+    updates[field] = value;
+  }
+
+  if (Object.keys(updates).length === 0) {
+    return res
+      .status(400)
+      .json(errorEnvelope(ErrorCode.VALIDATION_ERROR, 'At least one of retryCount, timeoutMs, batchSize is required'));
+  }
+
+  try {
+    const config = oracleConfigStore.update(updates);
+    return res.status(200).json(config);
+  } catch (error) {
+    const status = errorToHttpStatus(error);
+    return res
+      .status(status)
+      .json(errorEnvelope(statusToErrorCode(status), userFacingErrorMessage(status)));
+  }
+});
 
 /**
  * POST /api/oracle/submit-result
@@ -36,133 +104,78 @@ router.use(authenticate);
  * The oracle (a privileged service) must then sign the result and call the
  * escrow contract's `submit_result` method on Stellar Soroban.
  */
-router.post('/submit-result', async (req, res) => {
+router.post(
+  '/submit-result',
+  requirePermission(Permission.submit_results),
+  requireSignature,
+  async (req, res, next) => {
   const payload = req.body;
 
   if (!payload || typeof payload !== 'object') {
-    return res.status(400).json({ error: 'Request body must be JSON' });
+    return res.status(400).json(errorEnvelope(ErrorCode.VALIDATION_ERROR, 'Request body must be JSON'));
   }
 
-  const { matchId, gameId, platform, username } = payload;
-
-  // Validate input
-  if (typeof matchId !== 'number' || !Number.isFinite(matchId)) {
-    return res.status(400).json({ error: 'matchId must be a number' });
-  }
-
-  if (!gameId || typeof gameId !== 'string' || gameId.length === 0) {
-    return res.status(400).json({ error: 'gameId is required' });
-  }
-
-  if (!platform || (platform !== 'lichess' && platform !== 'chessdotcom')) {
-    return res.status(400).json({ error: 'platform must be lichess or chessdotcom' });
-  }
-
-  if (platform === 'chessdotcom' && (!username || typeof username !== 'string')) {
-    return res.status(400).json({ error: 'username is required for chessdotcom' });
+  const inputError = validateSubmitResultInput(payload);
+  if (inputError) {
+    return res.status(400).json(errorEnvelope(ErrorCode.VALIDATION_ERROR, inputError));
   }
 
   try {
-    // Fetch the match record
-    const match = await store.findByGameId(gameId);
-    if (!match) {
-      const storeSize = await store.count();
+    const result = await verifyGameResult(store, {
+      matchId: payload.matchId,
+      gameId: payload.gameId,
+      platform: payload.platform,
+      username: typeof payload.username === 'string' ? payload.username : undefined,
+      nonce: typeof payload.nonce === 'string' ? payload.nonce : undefined,
+      timestamp: typeof payload.timestamp === 'number' ? payload.timestamp : undefined,
+      oracleAddress: typeof payload.oracleAddress === 'string' ? payload.oracleAddress : undefined,
+    }, evidenceStore);
 
-      if (storeSize === 0) {
-        // The store is empty — most likely the process restarted and the
-        // in-memory store lost all match records. This is a persistence
-        // configuration problem, not a bad request from the caller.
-        logger.error(
-          {
-            game_id: gameId,
-            match_id: matchId,
-            store_count: 0,
-          },
-          'oracle_match_not_found_empty_store',
+    if (!result.ok) {
+      const message =
+        result.status >= 500
+          ? userFacingErrorMessage(result.status)
+          : result.details
+            ? `${result.error}: ${result.details}`
+            : result.error;
+      return res
+        .status(result.status)
+        .json(
+          errorEnvelope(statusToErrorCode(result.status), message, undefined, {
+            ...(result.hint ? { hint: result.hint } : {}),
+            ...(result.decisionId === undefined
+              ? {}
+              : { decisionId: result.decisionId }),
+          }),
         );
-        return res.status(404).json({
-          error: 'Match not found',
-          details: `No match found for gameId: ${gameId}. The match store is empty — the server may have restarted and lost in-memory state. Check your persistence configuration (QUEUE_STORE env var) and ensure matches are written to a durable store before deploying.`,
-          hint: 'persistence_loss_suspected',
-        });
-      }
-
-      logger.warn(
-        {
-          game_id: gameId,
-          match_id: matchId,
-          store_count: storeSize,
-        },
-        'oracle_match_not_found',
-      );
-      return res.status(404).json({
-        error: 'Match not found',
-        details: `No match found for gameId: ${gameId}`,
-      });
     }
 
-    // Ensure player identities were captured at match creation
-    if (!match.player1Username || !match.player2Username) {
-      return res.status(400).json({
-        error: 'Player identities not recorded',
-        details: 'Match was created without capturing player identities from the API',
-      });
-    }
-
-    // Fetch the game result from the chess platform API
-    let apiResult;
-    try {
-      if (platform === 'lichess') {
-        apiResult = await fetchLichessResult(gameId);
-      } else {
-        apiResult = await fetchChessDotComResult(username, gameId);
-      }
-    } catch (error) {
-      if (error instanceof GameNotFoundError) {
-        return res.status(404).json({
-          error: 'Game not found on platform',
-          details: error.message,
-        });
-      }
-      throw error;
-    }
-
-    // Create the identity map from the match record
-    const identityMap: PlayerIdentityMap = {
-      player1Address: match.player1,
-      player1Username: match.player1Username,
-      player2Address: match.player2,
-      player2Username: match.player2Username,
-      platform,
-    };
-
-    // Verify that the API players match the registered players
-    const verification = verifyPlayerIdentities(match, apiResult, identityMap);
-    if (!verification.valid) {
-      return res.status(400).json({
-        error: 'Player identity verification failed',
-        details: verification.error,
-      });
-    }
-
-    // If verification passes, return the result that can be submitted on-chain
     return res.status(200).json({
-      verified: true,
-      matchId: match.matchId,
-      gameId: apiResult.gameId,
-      result: apiResult.result,
-      whitePlayer: apiResult.whitePlayer,
-      blackPlayer: apiResult.blackPlayer,
-      status: apiResult.status,
-      message: 'Game result verified. Players match registered identities.',
+      decisionId: result.decisionId,
+      verified: result.verified,
+      matchId: result.matchId,
+      gameId: result.gameId,
+      result: result.result,
+      provider: result.provider,
+      whitePlayer: result.whitePlayer,
+      blackPlayer: result.blackPlayer,
+      status: result.status,
+      message: result.message,
     });
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'Unknown error';
-    return res.status(500).json({
-      error: 'Result verification failed',
-      details: message,
-    });
+    // #47 — mapped centrally so e.g. an upstream RateLimitError surfaces as
+    // 429 here instead of always flattening to 500.
+    const status = errorToHttpStatus(error);
+    return res
+      .status(status)
+      .json(
+        errorEnvelope(
+          statusToErrorCode(status),
+          userFacingErrorMessage(status),
+        ),
+      );
   }
-});
+  },
+);
 
 export default router;

@@ -14,6 +14,7 @@ import {
   PollingJobStore,
   PollingWorker,
   calculateNextPollDelay,
+  parsePollingIntervalMs,
   type PollJob,
   type GamePoller,
 } from '../src/services/polling.js';
@@ -45,6 +46,40 @@ class MockGamePoller implements GamePoller {
       status: 'completed' as const,
       result,
     };
+  }
+}
+
+/**
+ * Poller whose `poll()` blocks until the test explicitly releases it,
+ * simulating a chess-platform API call that is still in flight when
+ * shutdown is requested (#1719).
+ */
+class DelayedGamePoller implements GamePoller {
+  private release: (() => void) | null = null;
+  public pollStarted = false;
+
+  waitUntilStarted(): Promise<void> {
+    if (this.pollStarted) return Promise.resolve();
+    return new Promise((resolve) => {
+      const check = setInterval(() => {
+        if (this.pollStarted) {
+          clearInterval(check);
+          resolve();
+        }
+      }, 5);
+    });
+  }
+
+  releasePoll(): void {
+    this.release?.();
+  }
+
+  async poll(_job: PollJob) {
+    this.pollStarted = true;
+    await new Promise<void>((resolve) => {
+      this.release = resolve;
+    });
+    return { status: 'in_progress' as const };
   }
 }
 
@@ -123,12 +158,27 @@ describe('Game Polling System', () => {
       expect(job.platform).toBe('chessdotcom');
     });
 
-    it('throws when creating duplicate job for same matchId', () => {
+    // #46 — dedup key is (matchId, gameId), not matchId alone
+    it('throws when creating a duplicate job for the same (matchId, gameId) pair', () => {
       store.createJob(1, 'game-123', 'lichess');
 
       expect(() => {
+        store.createJob(1, 'game-123', 'lichess');
+      }).toThrow('Polling job already exists for match 1 (game game-123)');
+    });
+
+    it('treats the same matchId with a different gameId as a distinct job', () => {
+      // e.g. a cancelled match's matchId reused by a new match after a counter reset.
+      const first = store.createJob(1, 'game-123', 'lichess');
+
+      expect(() => {
         store.createJob(1, 'game-456', 'lichess');
-      }).toThrow('Polling job already exists for match 1');
+      }).not.toThrow();
+
+      const second = store.getJobByMatchId(1);
+      expect(second).not.toBeNull();
+      expect(second?.gameId).toBe('game-456');
+      expect(first.id).not.toBe(second?.id);
     });
 
     it('retrieves job by ID', () => {
@@ -243,6 +293,69 @@ describe('Game Polling System', () => {
       cleanup();
     });
 
+    // #1719 — graceful shutdown must drain in-flight polling work rather
+    // than abandoning it.
+    describe('graceful shutdown draining', () => {
+      it('stop() waits for an in-flight poll to finish before resolving', async () => {
+        const delayedPoller = new DelayedGamePoller();
+        const delayedStore = new PollingJobStore();
+        delayedStore.createJob(1, 'game-slow', 'lichess');
+
+        const delayedWorker = new PollingWorker(delayedStore, delayedPoller, {
+          pollingIntervalMs: 100,
+          maxPollingAttempts: 5,
+          backoffMultiplier: 1.0,
+          onGameCompleted: vi.fn().mockResolvedValue(undefined),
+          onMaxAttemptsExceeded: vi.fn().mockResolvedValue(undefined),
+        });
+
+        delayedWorker.start();
+        await delayedPoller.waitUntilStarted();
+
+        let stopResolved = false;
+        const stopPromise = delayedWorker.stop().then(() => {
+          stopResolved = true;
+        });
+
+        // stop() must not resolve while the poll it's draining is still
+        // running.
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(stopResolved).toBe(false);
+
+        delayedPoller.releasePoll();
+        await stopPromise;
+
+        expect(stopResolved).toBe(true);
+      });
+
+      it('does not start a new polling cycle after stop() has been called', async () => {
+        const delayedPoller = new DelayedGamePoller();
+        const delayedStore = new PollingJobStore();
+        delayedStore.createJob(1, 'game-slow', 'lichess');
+
+        const delayedWorker = new PollingWorker(delayedStore, delayedPoller, {
+          pollingIntervalMs: 10, // short, so a wrongly-scheduled next cycle would fire quickly
+          maxPollingAttempts: 5,
+          backoffMultiplier: 1.0,
+          onGameCompleted: vi.fn().mockResolvedValue(undefined),
+          onMaxAttemptsExceeded: vi.fn().mockResolvedValue(undefined),
+        });
+
+        delayedWorker.start();
+        await delayedPoller.waitUntilStarted();
+
+        const stopPromise = delayedWorker.stop();
+        delayedPoller.releasePoll();
+        await stopPromise;
+
+        // If a new cycle were wrongly scheduled, pollStarted would flip
+        // false->true again once the in-flight poll's own reschedule fired.
+        delayedPoller.pollStarted = false;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        expect(delayedPoller.pollStarted).toBe(false);
+      });
+    });
+
     it('increments polling attempt on each poll', async () => {
       const job = store.createJob(1, 'game-123', 'lichess');
       poller.setGameStatus('game-123', 'in_progress');
@@ -347,6 +460,99 @@ describe('Game Polling System', () => {
       expect(noCallbackStore.getJobByMatchId(3)).toBeNull();
     });
 
+    // #51 — a match Active longer than its on-chain timeout_ledgers window
+    // is moved to DLQ with reason TIMED_OUT instead of being polled forever.
+    it('moves a timed-out match to DLQ with reason TIMED_OUT', async () => {
+      const timeoutPoller = new MockGamePoller();
+      timeoutPoller.setGameStatus('game-timeout', 'in_progress');
+      const pollSpy = vi.spyOn(timeoutPoller, 'poll');
+
+      const onMaxAttemptsExceeded = vi.fn().mockResolvedValue(undefined);
+      const timeoutStore = new PollingJobStore();
+      // Current ledger is far past createdAtLedger (1000) + timeoutLedgers (120_960).
+      const getCurrentLedger = vi.fn().mockResolvedValue(1000 + 120_960 + 1);
+
+      const timeoutWorker = new PollingWorker(timeoutStore, timeoutPoller, {
+        pollingIntervalMs: 100,
+        maxPollingAttempts: 5,
+        backoffMultiplier: 1.0,
+        getCurrentLedger,
+        onGameCompleted: vi.fn().mockResolvedValue(undefined),
+        onMaxAttemptsExceeded,
+      });
+
+      // createdAtLedger=1000, timeoutLedgers defaults (not passed) to the
+      // worker's defaultTimeoutLedgers (120_960, matching TIMEOUT_LEDGERS).
+      const job = timeoutStore.createJob(1, 'game-timeout', 'lichess', undefined, 1000);
+
+      const cleanup = timeoutWorker.start();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      cleanup();
+
+      expect(getCurrentLedger).toHaveBeenCalled();
+      expect(onMaxAttemptsExceeded).toHaveBeenCalledWith(
+        expect.objectContaining({ matchId: 1, gameId: 'game-timeout' }),
+        'TIMED_OUT',
+      );
+      // Removed from the store, same as a max-attempts DLQ move.
+      expect(timeoutStore.getJobByMatchId(1)).toBeNull();
+      // The chess-platform API is never queried once the match has timed out.
+      expect(pollSpy).not.toHaveBeenCalled();
+    });
+
+    it('does not time out a match still within its timeout_ledgers window', async () => {
+      const inProgressPoller = new MockGamePoller();
+      inProgressPoller.setGameStatus('game-not-timed-out', 'in_progress');
+
+      const onMaxAttemptsExceeded = vi.fn().mockResolvedValue(undefined);
+      const withinWindowStore = new PollingJobStore();
+      const getCurrentLedger = vi.fn().mockResolvedValue(1000 + 100); // well within the window
+
+      const withinWindowWorker = new PollingWorker(withinWindowStore, inProgressPoller, {
+        pollingIntervalMs: 100,
+        maxPollingAttempts: 5,
+        backoffMultiplier: 1.0,
+        getCurrentLedger,
+        onGameCompleted: vi.fn().mockResolvedValue(undefined),
+        onMaxAttemptsExceeded,
+      });
+
+      withinWindowStore.createJob(1, 'game-not-timed-out', 'lichess', undefined, 1000, 120_960);
+
+      const cleanup = withinWindowWorker.start();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      cleanup();
+
+      expect(onMaxAttemptsExceeded).not.toHaveBeenCalled();
+      expect(withinWindowStore.getJobByMatchId(1)).not.toBeNull();
+    });
+
+    it('skips the ledger-timeout check entirely when createdAtLedger is not set', async () => {
+      const getCurrentLedger = vi.fn();
+      const noLedgerStore = new PollingJobStore();
+      const noLedgerPoller = new MockGamePoller();
+      noLedgerPoller.setGameStatus('game-no-ledger', 'in_progress');
+
+      const noLedgerWorker = new PollingWorker(noLedgerStore, noLedgerPoller, {
+        pollingIntervalMs: 100,
+        maxPollingAttempts: 5,
+        backoffMultiplier: 1.0,
+        getCurrentLedger,
+        onGameCompleted: vi.fn().mockResolvedValue(undefined),
+        onMaxAttemptsExceeded: vi.fn().mockResolvedValue(undefined),
+      });
+
+      // No createdAtLedger passed — existing callers unaffected by #51.
+      noLedgerStore.createJob(1, 'game-no-ledger', 'lichess');
+
+      const cleanup = noLedgerWorker.start();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      cleanup();
+
+      expect(getCurrentLedger).not.toHaveBeenCalled();
+      expect(noLedgerStore.getJobByMatchId(1)).not.toBeNull();
+    });
+
     it('calls onGameCompleted with job and result when game finishes', async () => {
       const onGameCompleted = vi.fn().mockResolvedValue(undefined);
       const completedStore = new PollingJobStore();
@@ -404,34 +610,45 @@ describe('Game Polling System', () => {
       expect(completedStore.getJobByMatchId(11)).toBeNull();
     });
 
-    it('logs an error but does not rethrow when onGameCompleted throws', async () => {
-      const onGameCompleted = vi.fn().mockRejectedValue(new Error('oracle_down'));
+    it("retains the completed result and retries without repolling when the callback fails", async () => {
+      const onGameCompleted = vi
+        .fn()
+        .mockRejectedValue(new Error("oracle_down"));
       const errorStore = new PollingJobStore();
 
-      const errorWorker = new PollingWorker(
-        errorStore,
-        poller,
-        {
-          pollingIntervalMs: 100,
-          maxPollingAttempts: 5,
-          backoffMultiplier: 1.0,
-          onGameCompleted,
-          onMaxAttemptsExceeded: vi.fn().mockResolvedValue(undefined),
-        },
-      );
+      const errorWorker = new PollingWorker(errorStore, poller, {
+        pollingIntervalMs: 100,
+        maxPollingAttempts: 5,
+        backoffMultiplier: 1.0,
+        onGameCompleted,
+        onMaxAttemptsExceeded: vi.fn().mockResolvedValue(undefined),
+      });
 
-      errorStore.createJob(12, 'game-error', 'lichess');
-      poller.setGameStatus('game-error', 'completed');
-      poller.setGameResult('game-error', 'Player2Wins');
+      errorStore.createJob(12, "game-error", "lichess");
+      poller.setGameStatus("game-error", "completed");
+      poller.setGameResult("game-error", "Player2Wins");
 
       // Should not throw even though the callback rejects
       const cleanup = errorWorker.start();
       await expect(
         new Promise<void>((resolve) => setTimeout(resolve, 50)),
       ).resolves.toBeUndefined();
-      cleanup();
+      await cleanup();
 
       expect(onGameCompleted).toHaveBeenCalled();
+      expect(errorStore.getJobByMatchId(12)?.pendingResult).toBe("Player2Wins");
+      onGameCompleted.mockResolvedValue(undefined);
+      const retryWorker = new PollingWorker(errorStore, poller, {
+        pollingIntervalMs: 100,
+        onGameCompleted,
+        onMaxAttemptsExceeded: vi.fn().mockResolvedValue(undefined),
+      });
+      const pollSpy = vi.spyOn(poller, 'poll');
+      const stopRetry = retryWorker.start();
+      await new Promise<void>((resolve) => setTimeout(resolve, 10));
+      await stopRetry();
+      expect(errorStore.getJobByMatchId(12)).toBeNull();
+      expect(pollSpy).not.toHaveBeenCalled();
     });
   });
 
@@ -474,5 +691,58 @@ describe('Game Polling System', () => {
 
       expect(job1.id).not.toBe(job2.id);
     });
+  });
+
+  describe('parsePollingIntervalMs (#34)', () => {
+    it('returns the default when the env var is unset', () => {
+      expect(parsePollingIntervalMs(undefined)).toBe(30_000);
+    });
+
+    it('returns the default when the env var is an empty string', () => {
+      expect(parsePollingIntervalMs('')).toBe(30_000);
+      expect(parsePollingIntervalMs('   ')).toBe(30_000);
+    });
+
+    it('parses a valid numeric string', () => {
+      expect(parsePollingIntervalMs('45000')).toBe(45_000);
+    });
+
+    it('throws a clear error for a non-numeric value', () => {
+      expect(() => parsePollingIntervalMs('abc')).toThrow(/Invalid POLLING_INTERVAL_MS/);
+      expect(() => parsePollingIntervalMs('abc')).toThrow(/"abc"/);
+    });
+
+    it('throws a clear error for zero', () => {
+      expect(() => parsePollingIntervalMs('0')).toThrow(/Invalid POLLING_INTERVAL_MS/);
+    });
+
+    it('throws a clear error for a negative value', () => {
+      expect(() => parsePollingIntervalMs('-5000')).toThrow(/Invalid POLLING_INTERVAL_MS/);
+    });
+
+    it('throws for Infinity/NaN-producing input', () => {
+      expect(() => parsePollingIntervalMs('Infinity')).toThrow(/Invalid POLLING_INTERVAL_MS/);
+    });
+  });
+});
+
+describe('permanent provider outcomes', () => {
+  it.each(['stop', 'review'] as const)('does not retry %s outcomes or submit them', async action => {
+    const store = new PollingJobStore();
+    const job = store.createJob(0, 'quarantined', 'lichess');
+    const onGameCompleted = vi.fn();
+    const onMaxAttemptsExceeded = vi.fn();
+    const poll = vi.fn().mockResolvedValue({ status: 'failed', action, reason: 'invalid evidence' });
+    const worker = new PollingWorker(store, { poll }, {
+      pollingIntervalMs: 100, maxPollingAttempts: 5, backoffMultiplier: 1,
+      onGameCompleted, onMaxAttemptsExceeded,
+    });
+    const cleanup = worker.start();
+    await new Promise(resolve => setTimeout(resolve, 150));
+    cleanup();
+    expect(poll).toHaveBeenCalledTimes(1);
+    expect(store.getJob(job.id)).toBeNull();
+    expect(onGameCompleted).not.toHaveBeenCalled();
+    expect(onMaxAttemptsExceeded).toHaveBeenCalledTimes(action === 'review' ? 1 : 0);
   });
 });
