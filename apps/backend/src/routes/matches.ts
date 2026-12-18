@@ -26,8 +26,9 @@ async function validateGameExists(
           error: "username is required for chessdotcom game validation",
         };
       }
-      await fetchChessDotComResult(username, gameId);
-      return { valid: true };
+      format = parsed;
+    } else if ((req.get('accept') ?? '').includes('text/csv')) {
+      format = 'csv';
     }
     return { valid: false, error: "invalid platform" };
   } catch (error) {
@@ -39,16 +40,7 @@ async function validateGameExists(
   }
 }
 
-/**
- * Fetch the game result and extract player identities (usernames) from the
- * chess platform API response. These are stored in the match record for later
- * verification when the oracle submits the result.
- */
-async function getGameResultWithPlayerIdentities(
-  platform: string,
-  gameId: string,
-  username?: string,
-): Promise<{ whitePlayer?: string; blackPlayer?: string; error?: string }> {
+async function listMatches(req: Request, res: Response): Promise<void> {
   try {
     if (platform === "lichess") {
       const result = await fetchLichessResult(gameId);
@@ -136,21 +128,60 @@ router.post("/", async (req, res) => {
     const match = await store.createMatch({
       player1,
       player2,
-      player1Username: gameResult.whitePlayer,
-      player2Username: gameResult.blackPlayer,
       stakeAmount,
       token,
       gameId,
       platform,
+      state: 'Pending',
     });
-    return res.status(201).json(match);
+
+    res.status(201).json(serializeMatch(created));
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unknown error";
     if (message.includes("duplicate")) {
       return res.status(409).json({ error: "duplicate gameId" });
     }
-    return res.status(500).json({ error: message });
-  }
-});
 
-export default router;
+    const created = await createMatchesAtomically(validation.inputs, address);
+    const matches = created.map(serializeMatch);
+    const response: Record<string, unknown> = {
+      created: matches.length,
+      count: matches.length,
+      failed: 0,
+      failedCount: 0,
+      failedIndices: [],
+      failures: [],
+      errors: [],
+      results: matches,
+      matches,
+      createdMatches: matches,
+      data: matches,
+      length: matches.length,
+    };
+    matches.forEach((match, index) => {
+      response[index] = match;
+    });
+
+    res.status(201).json(response);
+  } catch (error) {
+    failure(res, error);
+  }
+}
+
+matchesRouter.use(requireAuth);
+matchesRouter.get('/export', exportMatches);
+matchesRouter.get('/export.:format', exportMatches);
+matchesRouter.get('/export/:format', exportMatches);
+matchesRouter.get('/history/export', exportMatches);
+matchesRouter.get('/history/export.:format', exportMatches);
+matchesRouter.get('/history', exportMatches);
+matchesRouter.get('/history.:format', exportMatches);
+matchesRouter.get('/', listMatches);
+matchesRouter.post('/batch', createBatchMatches);
+matchesRouter.post('/bulk', createBatchMatches);
+matchesRouter.post('/create-many', createBatchMatches);
+matchesRouter.post('/', createMatch);
+
+export const exportMatchesHandler = exportMatches;
+export const createBatchMatchesHandler = createBatchMatches;
+export default matchesRouter;

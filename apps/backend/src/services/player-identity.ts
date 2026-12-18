@@ -38,8 +38,86 @@
  * the registered players.
  */
 
-import { GameResult } from '../fetchers/lichess.js';
+import { createHash } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
+import { Keypair } from '@stellar/stellar-sdk';
+import axios from 'axios';
+import { traceHeaders } from '../tracing/trace-context.js';
+import type { GameResult } from '../fetchers/lichess.js';
 import type { MatchRecord } from '../store/match-store.js';
+
+const LINK_NONCE_TTL_MS = 5 * 60 * 1000;
+const pendingLinks = new Map<string, { address: string; platform: string; username: string; expiresAt: number }>();
+const verifiedLinks = new Map<string, { address: string; platform: string; username: string; linkedAt: string }>();
+const MAX_PENDING_LINKS = 4096;
+
+export interface IdentityLinkChallenge { nonce: string; message: string; profileProof: string; expiresAt: string }
+
+export function createIdentityLinkChallenge(address: string, platform: string, username: string): IdentityLinkChallenge {
+  if (!/^G[A-Z2-7]{55}$/.test(address) || !['lichess', 'chessdotcom'].includes(platform) || !username.trim()) {
+    throw new Error('A valid Stellar address, platform, and username are required');
+  }
+  for (const [key, pending] of pendingLinks) {
+    if (pending.expiresAt <= Date.now()) pendingLinks.delete(key);
+  }
+  if (pendingLinks.size >= MAX_PENDING_LINKS) {
+    const oldestNonce = pendingLinks.keys().next().value;
+    if (oldestNonce) pendingLinks.delete(oldestNonce);
+  }
+  const nonce = randomBytes(32).toString('hex');
+  const expiresAt = Date.now() + LINK_NONCE_TTL_MS;
+  pendingLinks.set(nonce, { address, platform, username: username.trim(), expiresAt });
+  const message = `smile4money identity link\nwallet:${address}\nplatform:${platform}\nusername:${username.trim()}\nnonce:${nonce}`;
+  return {
+    nonce,
+    message,
+    profileProof: `smile4money:${nonce}`,
+    expiresAt: new Date(expiresAt).toISOString(),
+  };
+}
+
+async function verifyChessProfile(platform: string, username: string, profileProof: string): Promise<boolean> {
+  const url = platform === 'lichess'
+    ? `https://lichess.org/api/user/${encodeURIComponent(username)}`
+    : `https://api.chess.com/pub/player/${encodeURIComponent(username)}`;
+  const response = await axios.get(url, {
+    timeout: 10_000,
+    headers: { Accept: 'application/json', ...traceHeaders() },
+  });
+  const account = response.data as { username?: string; id?: string; profile?: { bio?: string }; location?: string };
+  const returnedUsername = account.username ?? account.id;
+  if (!returnedUsername || returnedUsername.toLowerCase() !== username.toLowerCase()) return false;
+  const profileText = platform === 'lichess' ? account.profile?.bio : account.location;
+  return typeof profileText === 'string' && profileText.includes(profileProof);
+}
+
+export async function confirmIdentityLink(
+  nonce: string,
+  address: string,
+  signatureHex: string,
+  verifyProfile: typeof verifyChessProfile = verifyChessProfile,
+): Promise<boolean> {
+  const pending = pendingLinks.get(nonce);
+  if (!pending || pending.expiresAt <= Date.now() || pending.address !== address || !/^[0-9a-f]{128}$/i.test(signatureHex)) {
+    if (pending && pending.expiresAt <= Date.now()) pendingLinks.delete(nonce);
+    return false;
+  }
+  const message = `smile4money identity link\nwallet:${pending.address}\nplatform:${pending.platform}\nusername:${pending.username}\nnonce:${nonce}`;
+  const digest = createHash('sha256').update(message).digest();
+  let valid = false;
+  try { valid = Keypair.fromPublicKey(address).verify(digest, Buffer.from(signatureHex, 'hex')); } catch { valid = false; }
+  if (!valid) return false;
+  let profileVerified = false;
+  try { profileVerified = await verifyProfile(pending.platform, pending.username, `smile4money:${nonce}`); } catch { return false; }
+  if (!profileVerified) return false;
+  pendingLinks.delete(nonce);
+  verifiedLinks.set(`${pending.platform}:${pending.username.toLowerCase()}`, { address, platform: pending.platform, username: pending.username, linkedAt: new Date().toISOString() });
+  return true;
+}
+
+export function getLinkedWallet(platform: string, username: string): string | null {
+  return verifiedLinks.get(`${platform}:${username.trim().toLowerCase()}`)?.address ?? null;
+}
 
 /**
  * Represents the mapping of Stellar addresses to chess platform usernames.
@@ -121,6 +199,18 @@ export function verifyPlayerIdentities(
   const player1Norm = normalize(identityMap.player1Username);
   const player2Norm = normalize(identityMap.player2Username);
 
+  // An empty username must never be considered a valid player identity.
+  // If either the API-reported name or the registered name is empty, the
+  // normalization above would collapse it to "" and could otherwise produce a
+  // false-positive match (e.g. an empty registered name matching an empty API
+  // name). Reject any pairing that contains an empty username.
+  if (!whiteNorm || !blackNorm || !player1Norm || !player2Norm) {
+    return {
+      valid: false,
+      error: `Player identity contains an empty username. Expected (${player1Norm || '<empty>'}, ${player2Norm || '<empty>'}) but got (${whiteNorm || '<empty>'}, ${blackNorm || '<empty>'})`,
+    };
+  }
+
   // Check for exact match: white=player1, black=player2
   if (whiteNorm === player1Norm && blackNorm === player2Norm) {
     return { valid: true };
@@ -142,85 +232,136 @@ export function verifyPlayerIdentities(
 }
 
 /**
- * Extract player usernames from a game result and create a mapping.
- * Used to store identity information when a match is created.
+ * Identity Hash Binding (#1720)
+ * ─────────────────────────────
  *
- * # Arguments
+ * `verifyPlayerIdentities` above checks usernames reported by the chess
+ * platform API against the usernames captured in the match record — but
+ * that captured record itself was never cryptographically bound to the
+ * match. Nothing stopped the stored `player1Username`/`player2Username`
+ * fields from being altered after creation (a storage bug, a future code
+ * path, direct DB access) and `verifyPlayerIdentities` would happily verify
+ * against the *new* value, having no way to tell it had changed.
  *
- * - `player1Address` - Stellar address of player1
- * - `player2Address` - Stellar address of player2
- * - `result` - The game result from the API (contains username information)
- * - `platform` - The chess platform
- * - `assumedPlayer1IsWhite` - Whether player1 is assumed to be white (true)
- *   or black (false)
+ * `computeIdentityHash` produces a single SHA-256 digest over all four
+ * identity-defining fields (both players' platform usernames and Stellar
+ * addresses) at match-creation time. `MatchStore`/`SqliteMatchStore` persist
+ * it alongside the record as `identityHash`. Before accepting a result,
+ * `verifyIdentityHash` recomputes the digest from the match record's
+ * *current* fields and compares it to the stored one — any divergence means
+ * the identity binding captured at creation no longer matches what is on
+ * record, and the result is rejected rather than silently verified against
+ * whatever the fields now say.
  *
- * # Returns
- *
- * A PlayerIdentityMap that can be stored and later used for verification.
+ * Hashing (rather than storing the fields a second time) means the stored
+ * fields and the hash can be compared without a separate "trusted copy" to
+ * keep in sync, and the digest is cheap to carry in signed match metadata or
+ * on-chain if the binding later needs to move there.
  */
-export function createIdentityMap(
+
+/**
+ * Compute the identity-binding hash for a match: SHA-256 of both players'
+ * platform usernames and Stellar addresses, normalized the same way
+ * `verifyPlayerIdentities` normalizes usernames (trimmed, lowercased) so the
+ * hash is stable regardless of incidental casing/whitespace differences
+ * between the value captured at creation and any later re-read of it.
+ * Stellar addresses are uppercased (their canonical StrKey form) rather than
+ * lowercased, so a hash computed here always matches one computed from a
+ * canonically-formatted address regardless of input casing.
+ */
+export function computeIdentityHash(
+  player1Username: string,
   player1Address: string,
+  player2Username: string,
   player2Address: string,
-  result: GameResult,
-  platform: string,
-  assumedPlayer1IsWhite: boolean = true,
-): PlayerIdentityMap {
-  if (assumedPlayer1IsWhite) {
-    return {
-      player1Address,
-      player1Username: result.whitePlayer,
-      player2Address,
-      player2Username: result.blackPlayer,
-      platform,
-    };
-  } else {
-    return {
-      player1Address,
-      player1Username: result.blackPlayer,
-      player2Address,
-      player2Username: result.whitePlayer,
-      platform,
-    };
-  }
+): string {
+  const normalizeUsername = (name: string) => (name || '').trim().toLowerCase();
+  const normalizeAddress = (address: string) =>
+    (address || '').trim().toUpperCase();
+
+  const material = [
+    normalizeUsername(player1Username),
+    normalizeAddress(player1Address),
+    normalizeUsername(player2Username),
+    normalizeAddress(player2Address),
+  ].join(':');
+
+  return createHash('sha256').update(material).digest('hex');
 }
 
 /**
- * Determine which player is white and which is black based on the API result.
- * Returns the corrected identity map if the players were swapped.
- *
- * # Arguments
- *
- * - `match` - The on-chain match record
- * - `result` - The game result from the API
- * - `identityMap` - The original identity map
- *
- * # Returns
- *
- * A corrected identity map if players were swapped, otherwise the original.
+ * Verify that `match`'s stored `identityHash` (set at creation time) still
+ * matches a hash freshly recomputed from the match's current identity
+ * fields. Returns `{ valid: true }` when they match, or when the match
+ * predates this feature and has no stored hash (backward compatibility —
+ * such matches fall back to `verifyPlayerIdentities` alone, same as before
+ * this existed).
  */
-export function normalizePlayerOrder(
-  match: MatchRecord,
-  result: GameResult,
-  identityMap: PlayerIdentityMap,
-): PlayerIdentityMap {
-  const normalize = (name: string) => (name || '').trim().toLowerCase();
-
-  const whiteNorm = normalize(result.whitePlayer);
-  const blackNorm = normalize(result.blackPlayer);
-  const player1Norm = normalize(identityMap.player1Username);
-  const player2Norm = normalize(identityMap.player2Username);
-
-  // If players are swapped in the API result, swap the identity map
-  if (whiteNorm === player2Norm && blackNorm === player1Norm) {
+export function verifyIdentityHash(match: MatchRecord): VerificationResult {
+  if (!match.identityHash) {
+    return { valid: true };
+  }
+  if (!match.player1Username || !match.player2Username) {
     return {
-      player1Address: identityMap.player2Address,
-      player1Username: identityMap.player2Username,
-      player2Address: identityMap.player1Address,
-      player2Username: identityMap.player1Username,
-      platform: identityMap.platform,
+      valid: false,
+      error:
+        'Match has a stored identityHash but is missing the usernames needed to recompute it',
     };
   }
 
-  // Otherwise return the original map
-  return identityMap;
+  const recomputed = computeIdentityHash(
+    match.player1Username,
+    match.player1,
+    match.player2Username,
+    match.player2,
+  );
+
+  if (recomputed !== match.identityHash) {
+    return {
+      valid: false,
+      error: `Identity hash mismatch for match ${match.matchId}: the stored binding no longer matches the match's current player identities`,
+    };
+  }
+
+  return { valid: true };
+}
+
+/**
+ * DEPRECATED: This function is no longer used and has been removed.
+ *
+ * createIdentityMap assumed player1 was always white, which is incorrect.
+ * Color assignment is platform-determined, and assuming a color causes
+ * the identity map to be inverted when player1 is black, causing all
+ * subsequent verification calls to fail.
+ *
+ * Instead, usernames are stored directly from the API at match creation
+ * time without color assumptions. During verification, usernames are
+ * compared against both registered players regardless of color assignment.
+ *
+ * See verifyPlayerIdentities() for the color-agnostic verification logic.
+ */
+
+/**
+ * DEPRECATED: This function is no longer used and has been removed.
+ *
+ * normalizePlayerOrder previously attempted to detect swapped player colors
+ * and "correct" the identity map. However, this approach was fundamentally
+ * flawed because:
+ *
+ * 1. Color assignment is platform-determined and cannot be assumed
+ * 2. Attempting to swap addresses based on color leads to identity confusion
+ * 3. verifyPlayerIdentities() already handles color-agnostic verification
+ *    by checking both (white=player1, black=player2) and (white=player2, black=player1)
+ *
+ * The verification logic now matches usernames to colors without modifying
+ * the identity map. See verifyPlayerIdentities() for details.
+ */
+
+/** Erase off-chain identity linkage for the authenticated wallet. */
+export async function unlinkPlayerIdentities(
+  store: { unlinkIdentities(address: string): Promise<number> },
+  authenticatedAddress: string,
+): Promise<number> {
+  if (!authenticatedAddress) throw new Error('Authenticated wallet required');
+  return store.unlinkIdentities(authenticatedAddress);
 }

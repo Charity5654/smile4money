@@ -16,17 +16,22 @@ A Soroban smart contract for trustless chess match wagering on Stellar. It holds
 - [Public Functions](#public-functions)
   - [initialize](#initialize)
   - [update_oracle](#update_oracle)
+  - [add_token](#add_token)
+  - [remove_token](#remove_token)
+  - [is_token_allowlisted](#is_token_allowlisted)
   - [pause](#pause)
   - [unpause](#unpause)
   - [create_match](#create_match)
   - [deposit](#deposit)
   - [submit_result](#submit_result)
+  - [enforce_timeout](#enforce_timeout)
   - [cancel_match](#cancel_match)
   - [get_match](#get_match)
   - [is_funded](#is_funded)
   - [get_escrow_balance](#get_escrow_balance)
 - [Match Lifecycle](#match-lifecycle)
 - [Events](#events)
+- [Testing](#testing)
 - [Security Notes](#security-notes)
 
 ---
@@ -37,16 +42,34 @@ A Soroban smart contract for trustless chess match wagering on Stellar. It holds
 Player1 + Player2 agree on a stake
         │
         ▼
-   create_match()  ──► Pending
-        │
-   deposit() x2   ──► Active
-        │
-  submit_result() ──► Completed  (winner gets 2× stake, or draw refunds both)
-        │
-   cancel_match() ──► Cancelled  (refunds any deposits already made)
+       create_match() ──► Pending ── deposit() × 2 ──► Active
+                           │                            │
+                     cancel_match()              submit_result()
+                           │                            │
+                           ▼                            ▼
+                       Cancelled                  PendingResult
+                                                      │
+                                               finalize_result()
+                                                      │
+                                                      ▼
+                                                  Completed
+
+                 Active ── enforce_timeout() ──► Cancelled
 ```
 
 The contract is initialized once with an **admin** and an **oracle** address. The admin controls administrative operations (pause/unpause, oracle rotation). The oracle is the only address authorized to submit match results.
+
+### Settlement finality and leaderboard accounting
+
+`submit_result` creates a provisional result. During the dispute window,
+`override_result` can replace it, and its audit event records both the prior
+and replacement winner. `finalize_result` pays the current winner and moves the
+match to terminal `Completed` state. Leaderboard relayers should record only
+the `match/completed` event; provisional results, corrections, and cancelled
+matches do not count. A finalized payout cannot be refunded or rewritten by
+this contract, so leaderboard totals are immutable after finalization. Any
+future protocol that supports post-final refunds must introduce an explicit
+compensating accounting entry rather than deleting the original result.
 
 ---
 
@@ -58,8 +81,9 @@ The contract is initialized once with an **admin** and an **oracle** address. Th
 pub enum MatchState {
     Pending,    // Created, awaiting both deposits
     Active,     // Both players deposited; game in progress
-    Completed,  // Result submitted; payout executed
-    Cancelled,  // Cancelled before activation
+    PendingResult, // Result submitted; dispute window is open
+    Completed,  // Result finalized; payout executed
+    Cancelled,  // Cancelled before activation or after timeout
 }
 ```
 
@@ -189,6 +213,73 @@ client.update_oracle(&new_oracle_address);
 
 ---
 
+### `add_token`
+
+Allowlists a SEP-41 token so that `create_match` may name it. Only the admin
+can call this. Emits `("admin", "token_add")`.
+
+```rust
+pub fn add_token(env: Env, token: Address, caller: Address) -> Result<(), Error>
+```
+
+The token is probed (its `decimals` is read) so a typo or a non-token address is
+rejected at configuration time rather than later at a player's deposit.
+
+Allowlisting a token is **not** an endorsement of it — it only records that the
+admin accepts it as a stake currency. The allowlist exists so an arbitrary
+caller cannot point the escrow at a contract of their choosing; deciding which
+currencies to list stays with the admin, and every change is recorded on-chain.
+
+**Errors**
+
+| Error | Condition |
+|-------|-----------|
+| `Unauthorized` | Caller is not the admin |
+| `TokenAlreadyListed` | The token is already allowlisted |
+
+---
+
+### `remove_token`
+
+Removes a token from the allowlist so no new match may be created in it. Only
+the admin can call this. Emits `("admin", "token_del")`.
+
+```rust
+pub fn remove_token(env: Env, token: Address, caller: Address) -> Result<(), Error>
+```
+
+**In-flight matches are unaffected.** Removal blocks *new* matches only; it does
+not touch matches that already exist. Their escrows stay in that token and
+still settle and pay out there, so a player who funded a match is never stranded
+mid-game. This is how a broken currency can be delisted safely.
+
+**Errors**
+
+| Error | Condition |
+|-------|-----------|
+| `Unauthorized` | Caller is not the admin |
+| `TokenNotListed` | The token was not allowlisted |
+| `CannotRemoveDefault` | The token is the contract's default token |
+
+The default token set at `initialize` cannot be removed — otherwise the contract
+could be left accepting no token at all, with no way to recover short of an
+upgrade.
+
+---
+
+### `is_token_allowlisted`
+
+Read-only check of whether a token is currently accepted.
+
+```rust
+pub fn is_token_allowlisted(env: Env, token: Address) -> bool
+```
+
+Lets a frontend grey out a currency selector without attempting a doomed
+`create_match`. The default token is always allowlisted.
+
+---
+
 ### `pause`
 
 Pauses the contract. Blocks `create_match`, `deposit`, and `submit_result`. Only the admin can call this.
@@ -255,7 +346,7 @@ pub fn create_match(
     player1: Address,
     player2: Address,
     stake_amount: i128,
-    token: Address,
+    token: Option<Address>,
     game_id: String,
     platform: Platform,
 ) -> Result<u64, Error>
@@ -268,9 +359,13 @@ pub fn create_match(
 | `player1` | `Address` | First player; must authorize this call |
 | `player2` | `Address` | Second player |
 | `stake_amount` | `i128` | Amount each player must deposit (must be > 0) |
-| `token` | `Address` | The Stellar asset contract address used for staking |
-| `game_id` | `String` | Unique identifier for the chess game (max 64 bytes) |
+| `token` | `Option<Address>` | SEP-41 token for this match. `None` uses the contract's default token. A non-`None` value must be on the admin-managed allowlist (see [`add_token`](#add_token)). |
+| `game_id` | `String` | Identifier for the chess game (max 64 bytes; duplicates rejected while the match record is retained) |
 | `platform` | `Platform` | Chess platform (`Lichess` or `ChessDotCom`) |
+
+The resolved token is stored on the match and is the token `deposit` pulls and
+the payout pays out in. Matches in different tokens can run side by side in the
+same contract.
 
 **Returns** `Ok(u64)` — the new match ID (auto-incremented from 0).
 
@@ -282,7 +377,7 @@ pub fn create_match(
 | `InvalidAmount` | `stake_amount` is ≤ 0 |
 | `InvalidPlayers` | `player1 == player2` |
 | `InvalidGameId` | `game_id` length exceeds 64 bytes |
-| `DuplicateGameId` | A match with this `game_id` already exists |
+| `DuplicateGameId` | A match with this `game_id` is still retained |
 | `AlreadyExists` | Internal: match ID collision (should not occur in practice) |
 | `Overflow` | Internal match counter overflow |
 
@@ -292,7 +387,7 @@ Emits `("match", "created")` with data `(match_id, player1, player2, stake_amoun
 
 **Storage**
 
-Match data is stored with a TTL of ~30 days (518,400 ledgers at 5s/ledger). The `game_id` is also stored to prevent reuse.
+Match data is stored with a TTL of ~30 days (518,400 ledgers at 5s/ledger). The `game_id` deduplication index is refreshed whenever the match is updated and expires with the match, preventing reuse throughout the match-retention window.
 
 **Example**
 
@@ -463,6 +558,29 @@ client.cancel_match(&match_id, &player1);
 
 ---
 
+### `enforce_timeout`
+
+Permissionlessly cancels an `Active` match and refunds both players after the
+configured `timeout_ledgers` have elapsed without an oracle result.
+
+```rust
+pub fn enforce_timeout(env: Env, match_id: u64) -> Result<(), Error>
+```
+
+Soroban contracts cannot submit transactions on their own. A player, keeper,
+or any other account must invoke this function after the deadline; the contract
+checks the activation ledger and performs the cancellation and refunds
+atomically. Oracle submissions after the timeout are rejected.
+
+| Error | Condition |
+|-------|-----------|
+| `MatchNotFound` | No match exists for `match_id` |
+| `InvalidState` | Match is not `Active` |
+| `TimeoutNotReached` | The configured timeout has not elapsed |
+| `InsufficientReserve` | The contract cannot refund both stakes and preserve its reserve |
+
+---
+
 ### `get_match`
 
 Returns the full `Match` struct for a given match ID.
@@ -575,15 +693,13 @@ create_match()
   deposit() × 2
       │
       ▼
-  [Active]
-      │
-  submit_result()
-      │
-      ▼
-  [Completed]
+  [Active] ── submit_result() ──► [PendingResult] ── finalize_result() ──► [Completed]
+     │
+     └── enforce_timeout() ──► [Cancelled]
 ```
 
-- A match in `Active` or `Completed` state **cannot** be cancelled.
+- A match in `Active` state can be cancelled by mutual player agreement or
+  permissionlessly after its timeout. Completed matches are terminal.
 - A match in `Pending` state **cannot** have a result submitted.
 - Deposits are only accepted in `Pending` state.
 
@@ -593,14 +709,111 @@ create_match()
 
 | Topic | Data | Emitted By |
 |-------|------|------------|
+| `("match", "transition")` | `(match_id, from_state, to_state, player1, player2, stake_amount, player1_amount, player2_amount)` | Every match lifecycle transition |
 | `("match", "created")` | `(match_id, player1, player2, stake_amount)` | `create_match` |
 | `("match", "deposit")` | `(match_id, player)` | `deposit` |
 | `("match", "activated")` | `match_id` | `deposit` (when both deposited) |
-| `("match", "completed")` | `(match_id, winner)` | `submit_result` |
-| `("match", "cancelled")` | `match_id` | `cancel_match` |
+| `("match", "completed")` | `(match_id, winner, payout_amount)` | `finalize_result` |
+| `("match", "cancelled")` | `(match_id, caller, player1_refund, player2_refund)` | `cancel_match` |
+| `("match", "timeout")` | `(match_id, caller)` | `claim_timeout` |
 | `("admin", "oracle")` | `new_oracle` | `update_oracle` |
 | `("admin", "paused")` | `()` | `pause` |
 | `("admin", "unpaused")` | `()` | `unpause` |
+
+The transition event uses `None` for `from_state` when a newly created match
+enters `Pending`. The two per-player amounts are zero for non-payout
+transitions; for completion or cancellation they record the amount paid or
+refunded to each player.
+
+---
+
+## Testing
+
+### Running Tests Locally
+
+This contract includes comprehensive unit tests and property-based fuzz tests using [proptest](https://docs.rs/proptest/1.0.0/proptest/). All tests can be run locally with standard Rust tooling.
+
+#### Prerequisites
+
+- Rust 1.88.0 or later
+- Soroban SDK and targets installed:
+  ```bash
+  rustup install 1.88.0
+  rustup target add wasm32-unknown-unknown
+  ```
+
+#### Run All Tests
+
+```bash
+cargo test -p smile4money-escrow --lib
+```
+
+#### Run Only Unit Tests
+
+```bash
+cargo test -p smile4money-escrow --lib tests:: -- --skip tests_fuzz
+```
+
+#### Run Only Fuzz Tests
+
+```bash
+cargo test -p smile4money-escrow --lib tests_fuzz
+```
+
+#### Run Property-Based Tests with Increased Iterations
+
+By default, proptest runs 256 iterations per test. To increase coverage (useful for finding rare edge cases), set the `PROPTEST_CASES` environment variable:
+
+```bash
+PROPTEST_CASES=1000 cargo test -p smile4money-escrow --lib tests_fuzz::prop_
+```
+
+#### Run Exhaustive Fuzz Tests Only
+
+The exhaustive fuzz tests exercise exact boundary conditions and known-bad inputs:
+
+```bash
+cargo test -p smile4money-escrow --lib tests_fuzz::fuzz_
+```
+
+### Fuzz Test Coverage
+
+The fuzz test suite (`src/tests_fuzz.rs`) covers:
+
+#### Stake Amount Validation
+
+- **Valid range**: Tests that amounts in `[MIN_STAKE, MAX_STAKE]` are accepted
+- **Below minimum**: Tests that stakes < `MIN_STAKE` are rejected with `StakeTooLow`
+- **Above maximum**: Tests that stakes > `MAX_STAKE` are rejected with `StakeTooHigh`
+- **Boundaries**: Exact tests for `MIN_STAKE`, `MIN_STAKE-1`, `MAX_STAKE`, `MAX_STAKE+1`, zero, and negative values
+
+#### Game ID Validation
+
+- **Valid IDs**: Tests accept alphanumeric strings, underscores, and hyphens in the range `[1, 64]` bytes
+- **Empty strings**: Tests reject empty game IDs with `InvalidGameId`
+- **Oversized IDs**: Tests reject game IDs > 64 bytes with `InvalidGameId`
+- **Invalid characters**: Tests reject game IDs containing `@`, `#`, `.`, `/`, spaces, null bytes, and other non-alphanumeric characters with `InvalidGameId`
+- **Length boundaries**: Exact tests for IDs at `MAX_GAME_ID_LEN`, one over, and one under
+
+#### Address Validation
+
+- **Identical players**: Tests reject `player1 == player2` with `InvalidPlayers`
+- **Distinct players**: Tests accept two different valid addresses
+- **Zero address**: Implementation already handles zero addresses (XDR-based check in `is_zero_address`)
+
+### CI Integration
+
+All fuzz tests are automatically run in the CI pipeline:
+
+1. **Escrow Fuzz Tests Job** — runs in GitHub Actions on every push to `master` and on all pull requests
+   - Property-based tests: 100 iterations per test via `PROPTEST_CASES=100`
+   - Exhaustive fuzz tests: All boundary and character validation tests
+
+To view CI test results:
+
+```bash
+# Check GitHub Actions: https://github.com/obajecollinsmicheal-cmd/smile4money/actions
+```
 
 ---
 

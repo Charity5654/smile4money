@@ -23,6 +23,7 @@ declare module "express-serve-static-core" {
   interface Request {
     address?: string;
   }
+  return undefined;
 }
 
 /**
@@ -47,7 +48,7 @@ export function authenticate(req: Request, res: Response, next: NextFunction) {
     });
   }
 
-  const token = auth.slice(7);
+  const token = match[1];
   try {
     const payload = jwt.verify(token, SECRET) as { address?: string };
     if (!payload || typeof payload.address !== "string") {
@@ -72,4 +73,12 @@ export function authenticate(req: Request, res: Response, next: NextFunction) {
       .status(401)
       .json({ error: "unauthorized", message: "Authentication failed" });
   }
+
+  (req as AuthenticatedRequest).playerAddress = address;
+  next();
 }
+
+export const authenticate = requireAuth;
+export const auth = requireAuth;
+
+export default requireAuth;

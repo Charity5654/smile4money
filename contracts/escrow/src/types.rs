@@ -1,4 +1,4 @@
-use soroban_sdk::{contracttype, Address, String};
+use soroban_sdk::{contracttype, Address, BytesN, String, Symbol};
 
 /// Represents the lifecycle state of a chess match held in escrow.
 ///
@@ -49,15 +49,15 @@ pub enum MatchState {
     ///
     /// Funds are held in escrow by the contract. The only way to leave this
     /// state is for the trusted oracle to call
-    /// [`submit_result`](crate::EscrowContract::submit_result) or for a
-    /// player to call [`claim_timeout`](crate::EscrowContract::claim_timeout)
-    /// after `TIMEOUT_LEDGERS` have elapsed since activation.
+    /// [`submit_result`](crate::EscrowContract::submit_result) or for any
+    /// account to call [`enforce_timeout`](crate::EscrowContract::enforce_timeout)
+    /// after the configured timeout has elapsed since activation.
     ///
     /// Valid transitions from `Active`:
     /// - → [`PendingResult`](MatchState::PendingResult): oracle submits a result;
     ///   dispute window begins.
-    /// - → [`Cancelled`](MatchState::Cancelled): either player calls
-    ///   `claim_timeout` after the match has been active for `TIMEOUT_LEDGERS`.
+    /// - → [`Cancelled`](MatchState::Cancelled): any account calls
+    ///   `enforce_timeout` after the configured timeout.
     Active,
 
     /// The oracle has submitted a result but the dispute window has not yet
@@ -70,6 +70,10 @@ pub enum MatchState {
     ///   [`finalize_result`](crate::EscrowContract::finalize_result) after
     ///   `DISPUTE_WINDOW_LEDGERS` have elapsed since the result was submitted.
     PendingResult,
+
+    /// A player or arbiter has contested the submitted result.
+    /// Finalization is held until resolved by arbiter or admin.
+    Contested,
 
     /// The oracle result has been finalized after the dispute window and the
     /// payout has been executed. This is a **terminal state**.
@@ -85,8 +89,13 @@ pub enum MatchState {
     /// respective player at the time of cancellation. A match can only be
     /// cancelled while in the [`Pending`](MatchState::Pending) state (via
     /// `cancel_match`) or timed out from the [`Active`](MatchState::Active)
-    /// state (via `claim_timeout`).
+    /// state (via `enforce_timeout`).
     Cancelled,
+
+    /// The result is final but at least one payout transfer failed (#2066).
+    /// The funds are still held by the escrow; `retry_payout` finishes the
+    /// payout and moves the match to `Completed`.
+    PayoutFailed,
 }
 
 /// The chess platform on which the game is being played.
@@ -141,7 +150,20 @@ pub enum Winner {
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum OptionalWinner {
+    /// No result is pending.
+    ///
+    /// Set when the match is created and after it leaves
+    /// [`MatchState::PendingResult`]. Stored as
+    /// [`Match::pending_winner`].
     None,
+
+    /// A result has been submitted by the oracle and is awaiting finalization.
+    ///
+    /// The wrapped [`Winner`] is set when the match enters
+    /// [`MatchState::PendingResult`] and may be replaced by the admin via
+    /// [`override_result`](crate::EscrowContract::override_result) while the
+    /// dispute window is open. [`finalize_result`](crate::EscrowContract::finalize_result)
+    /// reads it to determine the payout.
     Some(Winner),
 }
 
@@ -180,7 +202,12 @@ pub struct Match {
     ///
     /// Must be a positive integer (`> 0`). The total pot held in escrow when
     /// both players have deposited is `stake_amount × 2`.
-    pub stake_amount: i128,
+    ///
+    /// Stored as `u128` because a stake is a quantity of tokens and can never
+    /// be negative. Using an unsigned type makes that invariant explicit in
+    /// the type contract and prevents callers from having to reason about
+    /// (impossible) negative balances.
+    pub stake_amount: u128,
 
     /// The Stellar address of the SEP-41 token contract used for staking.
     ///
@@ -191,9 +218,9 @@ pub struct Match {
 
     /// The platform-specific identifier for the chess game being wagered on.
     ///
-    /// Must be non-empty and at most 64 bytes long. Each `game_id` can only
-    /// be used in a single match — duplicates are rejected with
-    /// [`Error::DuplicateGameId`](crate::errors::Error::DuplicateGameId).
+    /// Must be non-empty and at most 64 bytes long. A `game_id` cannot be
+    /// reused while its match record is retained; the deduplication index has
+    /// the same refreshed TTL as its match record.
     /// The oracle uses this value to look up the game result on the external
     /// platform API.
     pub game_id: String,
@@ -272,6 +299,142 @@ pub struct Match {
     /// [`finalize_result`](crate::EscrowContract::finalize_result) when the match
     /// transitions to [`MatchState::Completed`]. `None` for all other states.
     pub completed_ledger: Option<u32>,
+
+    /// Ledger timestamp (seconds) of player 1's deposit, once made (#2060).
+    pub player1_deposited_at: Option<u64>,
+
+    /// Ledger timestamp (seconds) of player 2's deposit, once made (#2060).
+    pub player2_deposited_at: Option<u64>,
+
+    /// The player who deposited first. Deposits may arrive in either order;
+    /// this records which one actually came first (#2060).
+    pub first_depositor: Option<Address>,
+
+    /// The token's `decimals()` when the match was created (#2072). The stake
+    /// is in units of this precision; payouts convert if the token changes.
+    pub token_decimals: u32,
+}
+
+/// The admin-configured stake range for new matches (#2059), in the token's
+/// smallest unit. Defaults to [`MIN_STAKE`](crate::constants::MIN_STAKE) ..=
+/// [`MAX_STAKE`](crate::constants::MAX_STAKE) until an admin sets it.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StakeLimits {
+    pub min: i128,
+    pub max: i128,
+}
+
+/// Administrative roles recognised by the contract.
+///
+/// Access control is role-based: each role is granted a fixed set of
+/// [`Permission`]s, and privileged entry points check that the caller holds
+/// the role required for the operation. Role assignments are stored under
+/// [`DataKey::Role`] and are managed exclusively by the
+/// [`Primary`](Role::Primary) admin.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Role {
+    /// The primary administrator.
+    ///
+    /// Holds every permission, including [`Permission::RoleManagement`], and
+    /// is the only role allowed to assign or revoke other roles. There is
+    /// exactly one primary admin, set during
+    /// [`initialize`](crate::EscrowContract::initialize).
+    Primary,
+
+    /// A secondary administrator.
+    ///
+    /// Intended for day-to-day operational tasks. Holds the routine
+    /// permissions (pause/unpause, oracle rotation, token management) but
+    /// cannot manage roles and cannot initiate or confirm an emergency drain.
+    Secondary,
+
+    /// An emergency administrator.
+    ///
+    /// Deliberately minimal: it may only initiate an emergency drain, and even
+    /// then the drain must be confirmed by a second authorised address (see
+    /// [`PendingDrain`]). It cannot pause, rotate the oracle, manage tokens or
+    /// assign roles.
+    Emergency,
+}
+
+/// A single privileged action that can be performed on the contract.
+///
+/// Permissions are scoped to [`Role`]s rather than to individual addresses so
+/// that the policy is auditable in one place. The mapping is:
+///
+/// | Permission        | Primary | Secondary | Emergency |
+/// |-------------------|---------|-----------|-----------|
+/// | `Pause`           | yes     | yes       | no        |
+/// | `Unpause`         | yes     | yes       | no        |
+/// | `DrainInitiate`   | yes     | no        | yes       |
+/// | `DrainConfirm`    | yes     | no        | yes       |
+/// | `OracleRotation`  | yes     | yes       | no        |
+/// | `TokenManagement` | yes     | yes       | no        |
+/// | `RoleManagement`  | yes     | no        | no        |
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Permission {
+    /// Pause the contract, blocking state-changing entry points.
+    Pause,
+
+    /// Resume normal operation after a pause.
+    Unpause,
+
+    /// Start the two-phase emergency drain by recording a [`PendingDrain`].
+    ///
+    /// The drain does not move funds; it only arms the operation. A second
+    /// authorised address must call the confirm step before any transfer
+    /// happens.
+    DrainInitiate,
+
+    /// Confirm a previously initiated emergency drain and execute it.
+    ///
+    /// Must be authorised by a different address from the initiator.
+    DrainConfirm,
+
+    /// Rotate the trusted oracle address.
+    OracleRotation,
+
+    /// Add or remove tokens from the accepted-token allowlist.
+    TokenManagement,
+
+    /// Assign or revoke [`Role`]s. Reserved for the
+    /// [`Primary`](Role::Primary) admin.
+    RoleManagement,
+}
+
+/// A two-phase emergency drain awaiting its second signature.
+///
+/// The first authorised signer calls the initiate step, which stores this
+/// record. A second authorised signer must then call the confirm step before
+/// `expiry_ledger`; the confirm step executes the transfer to the
+/// pre-registered [`DataKey::SafeAddress`] and clears the record. If the
+/// record expires, the drain is discarded and must be re-initiated.
+///
+/// This dual-signature requirement prevents a single compromised key from
+/// draining the contract.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingDrain {
+    /// The address that initiated the drain.
+    ///
+    /// The confirming address must differ from this one, otherwise a single
+    /// key could satisfy both phases.
+    pub initiator: Address,
+
+    /// The amount to drain, in the smallest unit of the token being drained.
+    ///
+    /// Recorded at initiation time so the confirming signer approves an exact
+    /// amount rather than whatever balance happens to be present later.
+    pub amount: i128,
+
+    /// The ledger sequence number after which this pending drain is invalid.
+    ///
+    /// Once `env.ledger().sequence()` exceeds this value the record can no
+    /// longer be confirmed and must be re-initiated.
+    pub expiry_ledger: u32,
 }
 
 /// Storage keys used by the escrow contract.
@@ -291,6 +454,8 @@ pub struct Match {
 /// | `DisputeWindowLedgers`     | Instance     | Configurable dispute window duration in ledgers |
 /// | `TimeoutLedgers`           | Instance     | Configurable match timeout duration in ledgers |
 /// | `GameId(String)`           | Persistent   | Deduplication index: game_id → match ID      |
+/// | `Role(Address)`            | Persistent   | The [`Role`] assigned to an address            |
+/// | `PendingDrain`             | Instance     | Armed two-phase emergency drain awaiting confirmation |
 ///
 /// Instance-tier keys share the contract's instance TTL. Persistent-tier keys
 /// have their own TTL extended to `MATCH_TTL_LEDGERS` on every write.
@@ -341,17 +506,38 @@ pub enum DataKey {
     /// The default SEP-41 token address used for staking.
     ///
     /// Set during [`initialize`](crate::EscrowContract::initialize). Each
-    /// [`Match`] also stores its own `token` field, which may differ if
-    /// per-match tokens are supported in future versions.
+    /// [`Match`] also stores its own `token` field, which is the token the
+    /// allowlist approved at creation time and the token its deposits and
+    /// payout use.
+    ///
+    /// This is the contract's *default* token, not the only permitted one:
+    /// [`add_token`](crate::EscrowContract::add_token) can extend the accepted
+    /// set, and it is seeded into the allowlist automatically by `initialize`
+    /// so an existing deployment keeps working unchanged.
     /// Stored in **instance** storage.
     Token,
 
+    /// Whether a given SEP-41 token is on the accepted-token allowlist.
+    ///
+    /// Presence of the key means "allowed"; absence means "rejected". A boolean
+    /// is stored rather than a `Vec<Address>` so that checking a token is a
+    /// single storage read with a fixed cost, independent of how many tokens
+    /// are allowlisted — iterating a list on the `create_match` path would
+    /// make match creation more expensive every time a token is added.
+    ///
+    /// Seeded with [`Token`](DataKey::Token) by `initialize` and maintained
+    /// exclusively by the admin via
+    /// [`add_token`](crate::EscrowContract::add_token) and
+    /// [`remove_token`](crate::EscrowContract::remove_token).
+    /// Stored in **persistent** storage, bumped alongside the match entries.
+    TokenAllowlisted(Address),
+
     /// The pre-registered destination address for [`emergency_drain`](crate::EscrowContract::emergency_drain).
     ///
-    /// Set immutably during [`initialize`](crate::EscrowContract::initialize).
-    /// `emergency_drain` always transfers funds to this address — it cannot
-    /// be overridden at call time. This eliminates the rug-pull vector where
-    /// a compromised admin key could redirect the drain to an arbitrary address.
+    /// Write-once: the only write is during [`initialize`](crate::EscrowContract::initialize),
+    /// and there is deliberately no setter. `emergency_drain` always transfers funds to this
+    /// address — it cannot be overridden at call time. This prevents a compromised admin key
+    /// from redirecting the drain to an arbitrary address and stealing escrowed funds.
     /// Stored in **instance** storage.
     SafeAddress,
 
@@ -366,19 +552,188 @@ pub enum DataKey {
     /// The configured match timeout duration in ledgers.
     ///
     /// Set during [`initialize`](crate::EscrowContract::initialize). Determines
-    /// how long a match can remain `Active` without an oracle result before
-    /// either player may call [`claim_timeout`](crate::EscrowContract::claim_timeout)
-    /// to reclaim their stakes. Defaults to `TIMEOUT_LEDGERS` (~7 days) if not
-    /// provided. Stored in **instance** storage.
+    /// how long a match can remain `Active` without an oracle result before a
+    /// player or any caller can invoke timeout enforcement and refund both
+    /// stakes. Defaults to `TIMEOUT_LEDGERS` (~7 days) if not provided.
+    /// Stored in **instance** storage.
     TimeoutLedgers,
 
     /// Deduplication index mapping a `game_id` string to its match ID.
     ///
-    /// Written by [`create_match`](crate::EscrowContract::create_match) to
-    /// prevent the same chess game from being used in more than one match.
-    /// Before creating a match, the contract checks whether this key already
-    /// exists; if it does, the call is rejected with
-    /// [`Error::DuplicateGameId`](crate::errors::Error::DuplicateGameId).
+    /// Written and refreshed alongside the match record so duplicate game IDs
+    /// remain blocked for the entire match-retention window. Before creating a
+    /// match, the contract checks whether this key exists; if it does, the call
+    /// is rejected with [`Error::DuplicateGameId`](crate::errors::Error::DuplicateGameId).
     /// Stored in **persistent** storage with the same TTL as the match.
     GameId(String),
+
+    /// The address of the designated dispute arbiter.
+    Arbiter,
+
+    /// Records submitted dispute evidence for a match: (match_id, evidence_index).
+    DisputeEvidence(u64, u32),
+
+    /// Total count of evidence records submitted for a given match.
+    DisputeEvidenceCount(u64),
+
+    /// The [`AdminRole`] assigned to an address by the primary admin.
+    Role(Address),
+
+    /// The emergency drain awaiting second-signer confirmation, if any.
+    PendingDrain,
+
+    /// The admin-configured [`StakeLimits`] (#2059).
+    StakeLimits,
+
+    /// The [`PayoutRecord`] of a match whose payout failed (#2066).
+    Payout(u64),
+
+    /// The admin's [`FeeConfig`] for payouts (#2067).
+    FeeConfig,
+
+    /// Running total of payout shortfalls caused by fees (#2069).
+    TotalShortfall,
+
+    /// Running [`OutcomeStats`] of completed matches (#2075).
+    OutcomeStats,
+
+    /// Dispute window for draw results, in ledgers (#2076).
+    DrawDisputeWindowLedgers,
+
+    /// Number of [`AdminAuditEntry`]s recorded (#2078).
+    AdminAuditLen,
+
+    /// The `n`th admin audit entry, written once (#2078).
+    AdminAudit(u32),
+
+    /// Number of [`PayoutEntry`]s recorded for an address (#2068).
+    PayoutHistoryLen(Address),
+
+    /// The `n`th [`PayoutEntry`] of an address, written once (#2068).
+    PayoutHistory(Address, u32),
+}
+
+/// The name `lib.rs` uses for [`Role`].
+pub type AdminRole = Role;
+
+impl Role {
+    /// Whether this role grants `permission` (see the table on [`Permission`]).
+    pub fn has_permission(&self, permission: Permission) -> bool {
+        match self {
+            Role::Primary => true,
+            Role::Secondary => matches!(
+                permission,
+                Permission::Pause
+                    | Permission::Unpause
+                    | Permission::OracleRotation
+                    | Permission::TokenManagement
+            ),
+            Role::Emergency => matches!(
+                permission,
+                Permission::DrainInitiate | Permission::DrainConfirm
+            ),
+        }
+    }
+}
+
+/// An immutable evidence record submitted in connection with a match dispute.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct DisputeEvidenceRecord {
+    pub submitter: Address,
+    pub evidence_hash: BytesN<32>,
+    pub timestamp_ledger: u32,
+}
+
+/// Who is owed what for a finalized match, and what has been paid (#2066).
+///
+/// Written when a payout transfer fails, so a retry pays only what is still
+/// outstanding and never pays anyone twice.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PayoutRecord {
+    /// Gross amounts owed by the outcome (2× / 1× stake), before fees.
+    pub player1_amount: i128,
+    pub player2_amount: i128,
+    /// Fee deducted from each payout, fixed when the match is finalized (#2067).
+    pub player1_fee: i128,
+    pub player2_fee: i128,
+    pub player1_paid: bool,
+    pub player2_paid: bool,
+    /// Payout attempts so far, including the first one in `finalize_result`.
+    pub attempts: u32,
+    /// Ledger timestamp of the first failed attempt.
+    pub first_failed_at: u64,
+    /// Ledger timestamp of the latest attempt.
+    pub last_attempt_at: u64,
+}
+
+/// Who bears the per-payout fee (#2067).
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FeePolicy {
+    /// The platform absorbs it; players receive the full amount.
+    PlatformCovers,
+    /// The whole fee is deducted from the player's payout.
+    PlayerCovers,
+    /// Half (rounded down) is deducted from the player; the platform covers the rest.
+    Split,
+}
+
+/// Payout fee settings (#2067). Network fees are paid in XLM by whoever
+/// submits the transaction; this recovers that cost, in the stake token,
+/// from each payout transfer according to `policy`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeeConfig {
+    /// Fee per payout transfer, in the token's smallest unit.
+    pub fee_per_payout: i128,
+    pub policy: FeePolicy,
+    /// Where deducted fees are sent.
+    pub collector: Address,
+}
+
+/// One completed payout to an address, for audit and tax reporting (#2068).
+/// Written once and never modified.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PayoutEntry {
+    pub match_id: u64,
+    /// Amount owed by the outcome, before fees.
+    pub gross: i128,
+    /// Fee deducted (`gross - net`).
+    pub fee: i128,
+    /// Amount actually transferred to the address.
+    pub net: i128,
+    /// Ledger timestamp (seconds) and sequence of the transfer.
+    pub timestamp: u64,
+    pub ledger: u32,
+}
+
+/// Counts of completed matches by outcome (#2075). Only ever incremented,
+/// when a match reaches `Completed`; nothing can lower or reset them.
+#[contracttype]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct OutcomeStats {
+    /// Decisive results (`player1_wins + player2_wins`).
+    pub wins: u64,
+    pub player1_wins: u64,
+    pub player2_wins: u64,
+    pub draws: u64,
+}
+
+/// One administrative action, recorded when it is performed (#2078).
+/// Entries are append-only: written once at the next index, never changed.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct AdminAuditEntry {
+    /// Short action name, e.g. `pause`, `oracle`, `role_set`, `drn_init`.
+    pub action: Symbol,
+    /// The address that authorised the action.
+    pub caller: Address,
+    /// Ledger sequence (height) and timestamp of the action.
+    pub ledger: u32,
+    pub timestamp: u64,
+    /// The action's parameters, in the entry point's argument order.
+    pub params: soroban_sdk::Vec<soroban_sdk::Val>,
 }

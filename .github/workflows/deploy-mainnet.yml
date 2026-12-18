@@ -2,6 +2,10 @@ name: Deploy to Mainnet
 
 on:
   workflow_dispatch:
+    inputs:
+      release_review:
+        description: 'Path to the release review record (docs/release-reviews/<release>.md), see docs/runbook.md §8'
+        required: true
   push:
     tags:
       - 'v*.*.*'
@@ -12,16 +16,23 @@ jobs:
     runs-on: ubuntu-latest
     environment: production
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      # Issue #125: no mainnet deploy without a release review that records
+      # every readiness gate and a GO decision (docs/runbook.md §8).
+      - name: Release review is GO
+        env:
+          REVIEW: ${{ github.event_name == 'push' && format('docs/release-reviews/{0}.md', github.ref_name) || github.event.inputs.release_review }}
+        run: python3 scripts/check_release_review.py "$REVIEW"
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@67ef31d5b988238dd797d409d6f9574278e20537 # master
         with:
           toolchain: 1.88.0
           targets: wasm32-unknown-unknown
 
       - name: Cache cargo
-        uses: actions/cache@v3
+        uses: actions/cache@6f8efc29b200d32929f49075959781ed54ec270c # v3
         with:
           path: |
             ~/.cargo/registry
@@ -49,21 +60,36 @@ jobs:
         run: echo "yes" | ./scripts/deploy_mainnet.sh
 
       - name: Deployment summary
-        env:
-          CONTRACT_ID: ${{ secrets.CONTRACT_ID }}
         run: |
+          # Extract contract addresses from .env written by the deploy script
+          ESCROW_ID=""
+          ORACLE_ID=""
+          if [ -f .env ]; then
+            ESCROW_ID=$(grep -E '^CONTRACT_ESCROW=' .env | cut -d'=' -f2-)
+            ORACLE_ID=$(grep -E '^CONTRACT_ORACLE=' .env | cut -d'=' -f2-)
+          fi
+
           {
             echo "## Mainnet Deployment Summary"
-            echo "**Date:** $(date -u '+%Y-%m-%d %H:%M UTC')"
-            echo "**Commit:** ${{ github.sha }}"
-            echo "**Ref:** ${{ github.ref }}"
+            echo ""
+            echo "| Field   | Value |"
+            echo "| ------- | ----- |"
+            echo "| Date    | $(date -u '+%Y-%m-%d %H:%M UTC') |"
+            echo "| Commit  | \`${{ github.sha }}\` |"
+            echo "| Ref     | \`${{ github.ref }}\` |"
             echo ""
             echo "### Deployed Contracts"
-            if [ -f .env ]; then
-              grep -E '^(CONTRACT_ESCROW|CONTRACT_ORACLE)=' .env || echo "Contract IDs not found in .env"
+            echo ""
+            echo "| Contract | Address |"
+            echo "| -------- | ------- |"
+            if [ -n "$ESCROW_ID" ]; then
+              echo "| Escrow   | \`${ESCROW_ID}\` |"
+            else
+              echo "| Escrow   | _not found in .env_ |"
             fi
-            if [ -n "$CONTRACT_ID" ]; then
-              echo ""
-              echo "**CONTRACT_ID secret:** $CONTRACT_ID"
+            if [ -n "$ORACLE_ID" ]; then
+              echo "| Oracle   | \`${ORACLE_ID}\` |"
+            else
+              echo "| Oracle   | _not found in .env_ |"
             fi
-          } >> $GITHUB_STEP_SUMMARY
+          } >> "$GITHUB_STEP_SUMMARY"

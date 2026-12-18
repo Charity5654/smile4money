@@ -1,7 +1,11 @@
 import React from 'react';
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import { describe, it, expect, vi } from 'vitest';
 import { MatchStatus } from '../src/components/MatchStatus';
+import { DISPUTE_WINDOW_LEDGERS, SECONDS_PER_LEDGER } from '../src/constants';
+
+/** Submit ledger used by the dispute-countdown tests below. */
+const SUBMIT_LEDGER = 1000;
 
 vi.mock('@stellar/stellar-sdk', () => ({
   Networks: {
@@ -26,7 +30,7 @@ vi.mock('@stellar/stellar-sdk', () => ({
 
 describe('MatchStatus — loading state', () => {
   it('shows loading state while fetching match', () => {
-    render(<MatchStatus matchId="123" />);
+    render(<MatchStatus matchId="123" onFetchMatch={() => new Promise(() => {})} />);
     // The loading skeleton uses data-testid="match-status-skeleton"
     expect(screen.getByTestId('match-status-skeleton')).toBeInTheDocument();
   });
@@ -34,7 +38,7 @@ describe('MatchStatus — loading state', () => {
 
 describe('MatchStatus — no match ID', () => {
   it('shows message when no match ID provided', () => {
-    render(<MatchStatus matchId="" />);
+    render(<MatchStatus matchId="" onFetchMatch={async () => null} />);
     expect(screen.getByTestId('match-status')).toBeInTheDocument();
     expect(screen.getByText(/Enter a match ID/i)).toBeInTheDocument();
   });
@@ -72,6 +76,169 @@ describe('MatchStatus — state rendering with match data', () => {
     });
   });
 
+  describe('deposit status indicators (zero, one, two-deposit states)', () => {
+    it('shows ○ for both players in zero-deposit state when deposit flags are omitted', async () => {
+      const onFetchMatch = vi.fn().mockResolvedValue({
+        id: '123',
+        state: 'Pending',
+        player1: 'GPLAYER1ABC',
+        player2: 'GPLAYER2XYZ',
+        stakeAmount: '100',
+        token: 'xlm',
+        platform: 'lichess',
+        gameId: 'game-abc',
+      });
+
+      render(<MatchStatus matchId="123" onFetchMatch={onFetchMatch} />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId('deposit-status')).toBeInTheDocument();
+      });
+
+      const rows = screen.getByTestId('deposit-status').querySelectorAll('.deposit-status-row');
+      expect(rows[0]).toHaveTextContent('Player 1: ○');
+      expect(rows[0]).not.toHaveTextContent('✓');
+      expect(rows[1]).toHaveTextContent('Player 2:');
+      expect(rows[1]).toHaveTextContent('○');
+      expect(rows[1]).not.toHaveTextContent('✓');
+    });
+
+    it('shows ○ for both players in zero-deposit state when flags are explicitly false', async () => {
+      const onFetchMatch = vi.fn().mockResolvedValue({
+        id: '123',
+        state: 'Pending',
+        player1: 'GPLAYER1ABC',
+        player2: 'GPLAYER2XYZ',
+        stakeAmount: '100',
+        token: 'xlm',
+        platform: 'lichess',
+        gameId: 'game-abc',
+        player1Deposited: false,
+        player2Deposited: false,
+      });
+
+      render(<MatchStatus matchId="123" onFetchMatch={onFetchMatch} />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId('deposit-status')).toBeInTheDocument();
+      });
+
+      const rows = screen.getByTestId('deposit-status').querySelectorAll('.deposit-status-row');
+      expect(rows[0]).toHaveTextContent('Player 1: ○');
+      expect(rows[0]).not.toHaveTextContent('✓');
+      expect(rows[1]).toHaveTextContent('○');
+      expect(rows[1]).not.toHaveTextContent('✓');
+    });
+
+    it('shows ✓ for player1 and ○ for player2 in one-deposit state (player1 deposited)', async () => {
+      const onFetchMatch = vi.fn().mockResolvedValue({
+        id: '123',
+        state: 'Pending',
+        player1: 'GPLAYER1ABC',
+        player2: 'GPLAYER2XYZ',
+        stakeAmount: '100',
+        token: 'xlm',
+        platform: 'lichess',
+        gameId: 'game-abc',
+        player1Deposited: true,
+        player2Deposited: false,
+      });
+
+      render(<MatchStatus matchId="123" onFetchMatch={onFetchMatch} />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId('deposit-status')).toBeInTheDocument();
+      });
+
+      const rows = screen.getByTestId('deposit-status').querySelectorAll('.deposit-status-row');
+      expect(rows[0]).toHaveTextContent('Player 1: ✓');
+      expect(rows[0]).not.toHaveTextContent('○');
+      expect(rows[1]).toHaveTextContent('○');
+      expect(rows[1]).not.toHaveTextContent('✓');
+    });
+
+    it('shows ○ for player1 and ✓ for player2 in one-deposit state (player2 deposited)', async () => {
+      const onFetchMatch = vi.fn().mockResolvedValue({
+        id: '123',
+        state: 'Pending',
+        player1: 'GPLAYER1ABC',
+        player2: 'GPLAYER2XYZ',
+        stakeAmount: '100',
+        token: 'xlm',
+        platform: 'lichess',
+        gameId: 'game-abc',
+        player1Deposited: false,
+        player2Deposited: true,
+      });
+
+      render(<MatchStatus matchId="123" onFetchMatch={onFetchMatch} />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId('deposit-status')).toBeInTheDocument();
+      });
+
+      const rows = screen.getByTestId('deposit-status').querySelectorAll('.deposit-status-row');
+      expect(rows[0]).toHaveTextContent('Player 1: ○');
+      expect(rows[0]).not.toHaveTextContent('✓');
+      expect(rows[1]).toHaveTextContent('✓');
+      expect(rows[1]).not.toHaveTextContent('○');
+    });
+
+    it('shows ✓ for both players in two-deposit state', async () => {
+      const onFetchMatch = vi.fn().mockResolvedValue({
+        id: '123',
+        state: 'Pending',
+        player1: 'GPLAYER1ABC',
+        player2: 'GPLAYER2XYZ',
+        stakeAmount: '100',
+        token: 'xlm',
+        platform: 'lichess',
+        gameId: 'game-abc',
+        player1Deposited: true,
+        player2Deposited: true,
+      });
+
+      render(<MatchStatus matchId="123" onFetchMatch={onFetchMatch} />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId('deposit-status')).toBeInTheDocument();
+      });
+
+      const rows = screen.getByTestId('deposit-status').querySelectorAll('.deposit-status-row');
+      expect(rows[0]).toHaveTextContent('Player 1: ✓');
+      expect(rows[0]).not.toHaveTextContent('○');
+      expect(rows[1]).toHaveTextContent('✓');
+      expect(rows[1]).not.toHaveTextContent('○');
+    });
+
+    it('reads explicit deposit flags when supplied as raw snake_case properties', async () => {
+      const onFetchMatch = vi.fn().mockResolvedValue({
+        id: '123',
+        state: 'Pending',
+        player1: 'GPLAYER1ABC',
+        player2: 'GPLAYER2XYZ',
+        stakeAmount: '100',
+        token: 'xlm',
+        platform: 'lichess',
+        gameId: 'game-abc',
+        player1_deposited: true,
+        player2_deposited: false,
+      });
+
+      render(<MatchStatus matchId="123" onFetchMatch={onFetchMatch} />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId('deposit-status')).toBeInTheDocument();
+      });
+
+      const rows = screen.getByTestId('deposit-status').querySelectorAll('.deposit-status-row');
+      expect(rows[0]).toHaveTextContent('Player 1: ✓');
+      expect(rows[0]).not.toHaveTextContent('○');
+      expect(rows[1]).toHaveTextContent('○');
+      expect(rows[1]).not.toHaveTextContent('✓');
+    });
+  });
+
   it('renders active state when match data is available', async () => {
     const onFetchMatch = vi.fn().mockResolvedValue({
       id: '123',
@@ -89,6 +256,41 @@ describe('MatchStatus — state rendering with match data', () => {
     await waitFor(() => {
       expect(screen.getByTestId('state-active')).toBeInTheDocument();
     });
+  });
+
+  it('warns when a polling refresh fails while showing cached data', async () => {
+    vi.useFakeTimers();
+    const onFetchMatch = vi
+      .fn()
+      .mockResolvedValueOnce({
+        id: '123',
+        state: 'Active',
+        player1: 'GPLAYER1ABC',
+        player2: 'GPLAYER2XYZ',
+        stakeAmount: '100',
+        token: 'xlm',
+        platform: 'lichess',
+        gameId: 'game-abc',
+      })
+      .mockRejectedValueOnce(new Error('Network unavailable'));
+
+    render(<MatchStatus matchId="123" onFetchMatch={onFetchMatch} />);
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId('state-active')).toBeInTheDocument();
+
+    await act(async () => {
+      vi.advanceTimersByTime(10_000);
+      await Promise.resolve();
+    });
+
+    expect(screen.getByTestId('match-refresh-warning')).toHaveTextContent(
+      'Unable to refresh — showing last known state.',
+    );
+    expect(screen.getByTestId('state-active')).toBeInTheDocument();
+    vi.useRealTimers();
   });
 
   it('renders completed state with winner', async () => {
@@ -404,10 +606,9 @@ describe('MatchStatus — PendingResult countdown', () => {
     expect(screen.queryByTestId('dispute-countdown')).not.toBeInTheDocument();
   });
 
-  it('renders the countdown with ~18 h remaining for a freshly submitted result', async () => {
-    // DISPUTE_WINDOW_LEDGERS = 17_280. Submit at ledger 1000, current = 1000
-    // => 17_280 ledgers × 5 s = 86 400 s remaining (~24 h, but we assert the
-    //    element exists and contains a time value)
+  it('renders the countdown with the full window remaining for a freshly submitted result', async () => {
+    // The full dispute window is DISPUTE_WINDOW_LEDGERS ledgers. We assert the
+    // element exists and renders a time value, not the exact figure.
     const onFetchMatch = vi.fn().mockResolvedValue({
       id: '101',
       state: 'PendingResult',
@@ -418,8 +619,8 @@ describe('MatchStatus — PendingResult countdown', () => {
       platform: 'lichess',
       gameId: 'pending-game-2',
       winner: 'Player2',
-      pendingResultLedger: 1000,
-      currentLedger: 1000, // submitted this ledger — full window remaining
+      pendingResultLedger: SUBMIT_LEDGER,
+      currentLedger: SUBMIT_LEDGER, // submitted this ledger — full window remaining
     });
 
     render(<MatchStatus matchId="101" onFetchMatch={onFetchMatch} />);
@@ -430,13 +631,16 @@ describe('MatchStatus — PendingResult countdown', () => {
 
     const countdown = screen.getByTestId('dispute-countdown');
     expect(countdown).toBeInTheDocument();
-    // Should mention hours since 17 280 × 5 s = 86 400 s = 24 h
+    // The full window in seconds is a whole number of hours, so the rendered
+    // value must contain an "h" component rather than only minutes/seconds.
+    const fullWindowSeconds = DISPUTE_WINDOW_LEDGERS * SECONDS_PER_LEDGER;
+    expect(fullWindowSeconds % 3600).toBe(0);
+    expect(Math.floor(fullWindowSeconds / 3600)).toBeGreaterThan(0);
     expect(screen.getByTestId('dispute-countdown-value').textContent).toMatch(/h/);
     expect(countdown.textContent).toMatch(/Payout available in/i);
   });
 
   it('shows half-elapsed countdown when current ledger is mid-window', async () => {
-    // Submit at 1000, current = 9640 (halfway through 17 280) => ~12 h left
     const onFetchMatch = vi.fn().mockResolvedValue({
       id: '102',
       state: 'PendingResult',
@@ -446,8 +650,9 @@ describe('MatchStatus — PendingResult countdown', () => {
       token: 'xlm',
       platform: 'lichess',
       gameId: 'pending-game-3',
-      pendingResultLedger: 1000,
-      currentLedger: 9640, // 1000 + 8640 ledgers in = halfway
+      pendingResultLedger: SUBMIT_LEDGER,
+      // Exactly halfway through the window.
+      currentLedger: SUBMIT_LEDGER + Math.floor(DISPUTE_WINDOW_LEDGERS / 2),
     });
 
     render(<MatchStatus matchId="102" onFetchMatch={onFetchMatch} />);
@@ -460,7 +665,6 @@ describe('MatchStatus — PendingResult countdown', () => {
   });
 
   it('shows "available now" when the dispute window has fully elapsed', async () => {
-    // Submit at 1000, current = 1000 + 17 280 + 1 = 18 281 — window is past
     const onFetchMatch = vi.fn().mockResolvedValue({
       id: '103',
       state: 'PendingResult',
@@ -470,8 +674,9 @@ describe('MatchStatus — PendingResult countdown', () => {
       token: 'xlm',
       platform: 'lichess',
       gameId: 'pending-game-4',
-      pendingResultLedger: 1000,
-      currentLedger: 18_281, // 1 ledger past the window close
+      pendingResultLedger: SUBMIT_LEDGER,
+      // One ledger past the window close.
+      currentLedger: SUBMIT_LEDGER + DISPUTE_WINDOW_LEDGERS + 1,
     });
 
     render(<MatchStatus matchId="103" onFetchMatch={onFetchMatch} />);
@@ -508,5 +713,15 @@ describe('MatchStatus — PendingResult countdown', () => {
 
     expect(screen.getByText(/Draw/)).toBeInTheDocument();
     expect(screen.getByTestId('dispute-countdown')).toBeInTheDocument();
+  });
+});
+
+describe('MatchStatus — reader contract', () => {
+  it('reports missing reader configuration for untyped callers', async () => {
+    // @ts-expect-error A configured reader is required at compile time.
+    render(<MatchStatus matchId="123" />);
+    expect(await screen.findByTestId('match-error')).toHaveTextContent(
+      'requires an onFetchMatch reader',
+    );
   });
 });
