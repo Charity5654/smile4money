@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { afterEach, describe, it, expect, vi, beforeEach } from "vitest";
 import {
   loadRetryConfig,
   calculateBackoffDelay,
@@ -7,23 +7,22 @@ import {
   submitWithIdempotence,
   type RetryConfig,
   type OracleSubmission,
-} from '../src/services/oracle-submit.js';
-import { listDlqEntries, removeDlqEntry } from '../src/queue.js';
+} from "../src/services/oracle-submit.js";
+import { closeQueue, initializeQueue, listDlqEntries } from "../src/queue.js";
 
-// Clear DLQ between tests
-function clearDlq() {
-  for (const entry of listDlqEntries()) {
-    removeDlqEntry(entry.id);
-  }
-}
-
-beforeEach(() => {
-  clearDlq();
-  vi.useFakeTimers();
+beforeEach(async () => {
+  process.env.QUEUE_STORE = "memory";
+  await initializeQueue();
 });
 
-describe('loadRetryConfig', () => {
-  it('returns default config when env vars are not set', () => {
+afterEach(async () => {
+  vi.useRealTimers();
+  await closeQueue();
+  delete process.env.QUEUE_STORE;
+});
+
+describe("loadRetryConfig", () => {
+  it("returns default config when env vars are not set", () => {
     delete process.env.ORACLE_MAX_RETRIES;
     delete process.env.ORACLE_RETRY_BASE_MS;
     delete process.env.ORACLE_RETRY_MAX_MS;
@@ -34,10 +33,10 @@ describe('loadRetryConfig', () => {
     expect(config.maxDelayMs).toBe(60000);
   });
 
-  it('reads config from environment variables', () => {
-    process.env.ORACLE_MAX_RETRIES = '10';
-    process.env.ORACLE_RETRY_BASE_MS = '500';
-    process.env.ORACLE_RETRY_MAX_MS = '30000';
+  it("reads config from environment variables", () => {
+    process.env.ORACLE_MAX_RETRIES = "10";
+    process.env.ORACLE_RETRY_BASE_MS = "500";
+    process.env.ORACLE_RETRY_MAX_MS = "30000";
 
     const config = loadRetryConfig();
     expect(config.maxRetries).toBe(10);
@@ -46,14 +45,14 @@ describe('loadRetryConfig', () => {
   });
 });
 
-describe('calculateBackoffDelay', () => {
+describe("calculateBackoffDelay", () => {
   const config: RetryConfig = {
     maxRetries: 5,
     baseDelayMs: 1000,
     maxDelayMs: 60000,
   };
 
-  it('calculates exponential backoff for each attempt', () => {
+  it("calculates exponential backoff for each attempt", () => {
     expect(calculateBackoffDelay(0, config)).toBe(1000);
     expect(calculateBackoffDelay(1, config)).toBe(2000);
     expect(calculateBackoffDelay(2, config)).toBe(4000);
@@ -62,13 +61,13 @@ describe('calculateBackoffDelay', () => {
     expect(calculateBackoffDelay(5, config)).toBe(32000);
   });
 
-  it('caps delay at maxDelayMs', () => {
+  it("caps delay at maxDelayMs", () => {
     expect(calculateBackoffDelay(6, config)).toBe(60000);
     expect(calculateBackoffDelay(7, config)).toBe(60000);
     expect(calculateBackoffDelay(10, config)).toBe(60000);
   });
 
-  it('respects custom base and max values', () => {
+  it("respects custom base and max values", () => {
     const customConfig: RetryConfig = {
       maxRetries: 3,
       baseDelayMs: 500,
@@ -82,7 +81,7 @@ describe('calculateBackoffDelay', () => {
   });
 });
 
-describe('submitWithRetry', () => {
+describe("submitWithRetry", () => {
   const config: RetryConfig = {
     maxRetries: 3,
     baseDelayMs: 100,
@@ -91,11 +90,11 @@ describe('submitWithRetry', () => {
 
   const submission: OracleSubmission = {
     matchId: 42,
-    gameId: 'lichess_abc123',
-    result: 'Player1Wins',
+    gameId: "lichess_abc123",
+    result: "Player1Wins",
   };
 
-  it('succeeds on first attempt', async () => {
+  it("succeeds on first attempt", async () => {
     const handler = vi.fn().mockResolvedValue(undefined);
     const result = await submitWithRetry(submission, handler, config);
 
@@ -104,8 +103,8 @@ describe('submitWithRetry', () => {
     expect(result).toBeUndefined();
   });
 
-  it('retries on transient failures', async () => {
-    const error = new Error('RPC timeout');
+  it("retries on transient failures", async () => {
+    const error = new Error("RPC timeout");
     const handler = vi
       .fn()
       .mockRejectedValueOnce(error)
@@ -118,8 +117,8 @@ describe('submitWithRetry', () => {
     expect(result).toBeUndefined();
   });
 
-  it('writes to DLQ after max retries exhausted', async () => {
-    const error = new Error('Fee bump required');
+  it("writes to DLQ after max retries exhausted", async () => {
+    const error = new Error("Fee bump required");
     const handler = vi.fn().mockRejectedValue(error);
 
     const result = await submitWithRetry(submission, handler, config);
@@ -131,46 +130,46 @@ describe('submitWithRetry', () => {
     expect(result?.failureReason).toBe(error.message);
   });
 
-  it('respects exponential backoff timing', async () => {
+  it("respects exponential backoff timing", async () => {
     const handler = vi
       .fn()
-      .mockRejectedValueOnce(new Error('err'))
+      .mockRejectedValueOnce(new Error("err"))
       .mockResolvedValueOnce(undefined);
 
+    vi.useFakeTimers();
     const promise = submitWithRetry(submission, handler, config);
 
-    // Verify delays match exponential backoff
     const delay1 = calculateBackoffDelay(0, config); // 100ms
-    expect(vi.getTimerCount()).toBe(1);
-    vi.advanceTimersByTime(delay1);
-    
+    await vi.advanceTimersByTimeAsync(delay1 - 1);
+    expect(handler).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
     await promise;
     expect(handler).toHaveBeenCalledTimes(2);
   });
 
-  it('increases attempt count on retries', async () => {
-    const handler = vi.fn().mockRejectedValue(new Error('err'));
+  it("increases attempt count on retries", async () => {
+    const handler = vi.fn().mockRejectedValue(new Error("err"));
     const result = await submitWithRetry(submission, handler, config);
 
     expect(result?.attempts).toBe(config.maxRetries + 1);
   });
 
-  it('preserves submission details in DLQ entry', async () => {
-    const handler = vi.fn().mockRejectedValue(new Error('network error'));
+  it("preserves submission details in DLQ entry", async () => {
+    const handler = vi.fn().mockRejectedValue(new Error("network error"));
     const result = await submitWithRetry(submission, handler, config);
 
     expect(result?.payload).toEqual(submission);
-    const dlqEntries = listDlqEntries();
+    const dlqEntries = await listDlqEntries();
     expect(dlqEntries[0].payload).toEqual(submission);
   });
 });
 
-describe('retryDlqEntry', () => {
-  it('removes entry from DLQ on successful retry', async () => {
+describe("retryDlqEntry", () => {
+  it("removes entry from DLQ on successful retry", async () => {
     const submission: OracleSubmission = {
       matchId: 1,
-      gameId: 'game1',
-      result: 'Draw',
+      gameId: "game1",
+      result: "Draw",
     };
     const config: RetryConfig = {
       maxRetries: 3,
@@ -180,12 +179,12 @@ describe('retryDlqEntry', () => {
 
     // Write to DLQ first
     const dlqEntry = await (async () => {
-      const handler = vi.fn().mockRejectedValue(new Error('err'));
+      const handler = vi.fn().mockRejectedValue(new Error("err"));
       return await submitWithRetry(submission, handler, config);
     })();
 
     expect(dlqEntry).toBeDefined();
-    expect(listDlqEntries()).toHaveLength(1);
+    expect(await listDlqEntries()).toHaveLength(1);
 
     // Retry the entry
     const handler = vi.fn().mockResolvedValue(undefined);
@@ -195,11 +194,11 @@ describe('retryDlqEntry', () => {
     expect(handler).toHaveBeenCalledWith(submission);
   });
 
-  it('keeps entry in DLQ on retry failure', async () => {
+  it("keeps entry in DLQ on retry failure", async () => {
     const submission: OracleSubmission = {
       matchId: 2,
-      gameId: 'game2',
-      result: 'Player2Wins',
+      gameId: "game2",
+      result: "Player2Wins",
     };
     const config: RetryConfig = {
       maxRetries: 2,
@@ -209,25 +208,25 @@ describe('retryDlqEntry', () => {
 
     // Write to DLQ
     const dlqEntry = await (async () => {
-      const handler = vi.fn().mockRejectedValue(new Error('err'));
+      const handler = vi.fn().mockRejectedValue(new Error("err"));
       return await submitWithRetry(submission, handler, config);
     })();
 
-    expect(listDlqEntries()).toHaveLength(1);
+    expect(await listDlqEntries()).toHaveLength(1);
 
     // Retry fails
-    const handler = vi.fn().mockRejectedValue(new Error('still failing'));
+    const handler = vi.fn().mockRejectedValue(new Error("still failing"));
     const success = await retryDlqEntry(dlqEntry!, handler);
 
     expect(success).toBe(false);
-    expect(listDlqEntries()).toHaveLength(1);
+    expect(await listDlqEntries()).toHaveLength(1);
   });
 
-  it('returns false when handler throws', async () => {
+  it("returns false when handler throws", async () => {
     const submission: OracleSubmission = {
       matchId: 3,
-      gameId: 'game3',
-      result: 'Player1Wins',
+      gameId: "game3",
+      result: "Player1Wins",
     };
     const config: RetryConfig = {
       maxRetries: 1,
@@ -236,18 +235,18 @@ describe('retryDlqEntry', () => {
     };
 
     const dlqEntry = await (async () => {
-      const handler = vi.fn().mockRejectedValue(new Error('network'));
+      const handler = vi.fn().mockRejectedValue(new Error("network"));
       return await submitWithRetry(submission, handler, config);
     })();
 
-    const handler = vi.fn().mockRejectedValue(new Error('RPC down'));
+    const handler = vi.fn().mockRejectedValue(new Error("RPC down"));
     const success = await retryDlqEntry(dlqEntry!, handler);
 
     expect(success).toBe(false);
   });
 });
 
-describe('submitWithIdempotence', () => {
+describe("submitWithIdempotence", () => {
   const config: RetryConfig = {
     maxRetries: 2,
     baseDelayMs: 100,
@@ -256,11 +255,11 @@ describe('submitWithIdempotence', () => {
 
   const submission: OracleSubmission = {
     matchId: 42,
-    gameId: 'lichess_abc123',
-    result: 'Player1Wins',
+    gameId: "lichess_abc123",
+    result: "Player1Wins",
   };
 
-  it('skips submission if result already exists on-chain', async () => {
+  it("skips submission if result already exists on-chain", async () => {
     const existenceChecker = vi.fn().mockResolvedValue(true);
     const handler = vi.fn().mockResolvedValue(undefined);
 
@@ -268,7 +267,7 @@ describe('submitWithIdempotence', () => {
       submission,
       handler,
       existenceChecker,
-      config
+      config,
     );
 
     // Should return undefined (success), but handler not called
@@ -277,7 +276,7 @@ describe('submitWithIdempotence', () => {
     expect(existenceChecker).toHaveBeenCalledWith(submission.matchId);
   });
 
-  it('proceeds with submission if result does not exist', async () => {
+  it("proceeds with submission if result does not exist", async () => {
     const existenceChecker = vi.fn().mockResolvedValue(false);
     const handler = vi.fn().mockResolvedValue(undefined);
 
@@ -285,7 +284,7 @@ describe('submitWithIdempotence', () => {
       submission,
       handler,
       existenceChecker,
-      config
+      config,
     );
 
     // Should succeed and call handler
@@ -293,8 +292,8 @@ describe('submitWithIdempotence', () => {
     expect(handler).toHaveBeenCalledWith(submission);
   });
 
-  it('continues with submission if existence check fails', async () => {
-    const checkError = new Error('RPC timeout on existence check');
+  it("continues with submission if existence check fails", async () => {
+    const checkError = new Error("RPC timeout on existence check");
     const existenceChecker = vi.fn().mockRejectedValue(checkError);
     const handler = vi.fn().mockResolvedValue(undefined);
 
@@ -302,7 +301,7 @@ describe('submitWithIdempotence', () => {
       submission,
       handler,
       existenceChecker,
-      config
+      config,
     );
 
     // Should attempt submission despite check failure
@@ -311,35 +310,35 @@ describe('submitWithIdempotence', () => {
     expect(existenceChecker).toHaveBeenCalledWith(submission.matchId);
   });
 
-  it('writes to DLQ if submission fails after existence check passes', async () => {
+  it("writes to DLQ if submission fails after existence check passes", async () => {
     const existenceChecker = vi.fn().mockResolvedValue(false);
-    const handler = vi.fn().mockRejectedValue(new Error('Fee bump required'));
+    const handler = vi.fn().mockRejectedValue(new Error("Fee bump required"));
 
     const result = await submitWithIdempotence(
       submission,
       handler,
       existenceChecker,
-      config
+      config,
     );
 
     // Should write to DLQ after retries exhausted
     expect(result).toBeDefined();
     expect(result?.payload).toEqual(submission);
-    expect(listDlqEntries()).toHaveLength(1);
+    expect(await listDlqEntries()).toHaveLength(1);
   });
 
-  it('handles idempotent race condition: result exists mid-retry', async () => {
+  it("handles idempotent race condition: result exists mid-retry", async () => {
     const existenceChecker = vi.fn().mockResolvedValue(false);
     const handler = vi
       .fn()
-      .mockRejectedValueOnce(new Error('RPC error'))
+      .mockRejectedValueOnce(new Error("RPC error"))
       .mockResolvedValueOnce(undefined);
 
     const result = await submitWithIdempotence(
       submission,
       handler,
       existenceChecker,
-      config
+      config,
     );
 
     // Should succeed after retry
@@ -347,49 +346,41 @@ describe('submitWithIdempotence', () => {
     expect(handler).toHaveBeenCalledTimes(2);
   });
 
-  it('logs existence check failures as warnings', async () => {
-    const existenceChecker = vi.fn().mockRejectedValue(new Error('Network error'));
+  it("logs existence check failures as warnings", async () => {
+    const existenceChecker = vi
+      .fn()
+      .mockRejectedValue(new Error("Network error"));
     const handler = vi.fn().mockResolvedValue(undefined);
 
     // Suppress logger output for test clarity
-    const warnSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const warnSpy = vi.spyOn(console, "error").mockImplementation(() => {});
 
-    await submitWithIdempotence(
-      submission,
-      handler,
-      existenceChecker,
-      config
-    );
+    await submitWithIdempotence(submission, handler, existenceChecker, config);
 
     expect(handler).toHaveBeenCalled();
     warnSpy.mockRestore();
   });
 
-  it('logs idempotent skips as informational', async () => {
+  it("logs idempotent skips as informational", async () => {
     const existenceChecker = vi.fn().mockResolvedValue(true);
     const handler = vi.fn();
 
-    const infoSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const infoSpy = vi.spyOn(console, "log").mockImplementation(() => {});
 
-    await submitWithIdempotence(
-      submission,
-      handler,
-      existenceChecker,
-      config
-    );
+    await submitWithIdempotence(submission, handler, existenceChecker, config);
 
     // Verify that info log was called (logged as JSON)
     expect(infoSpy).toHaveBeenCalled();
     const logCall = infoSpy.mock.calls[0][0];
-    expect(logCall).toContain('already exists');
+    expect(logCall).toContain("already exists");
 
     infoSpy.mockRestore();
   });
 
-  it('checks existence before each submission batch', async () => {
+  it("checks existence before each submission batch", async () => {
     const submissions = [
-      { matchId: 1, gameId: 'game1', result: 'Player1Wins' as const },
-      { matchId: 2, gameId: 'game2', result: 'Player2Wins' as const },
+      { matchId: 1, gameId: "game1", result: "Player1Wins" as const },
+      { matchId: 2, gameId: "game2", result: "Player2Wins" as const },
     ];
 
     for (const sub of submissions) {

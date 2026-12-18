@@ -25,12 +25,12 @@ Out of scope for this document: frontend hosting, Oracle service runtime infrast
 
 Environments are defined in `environments.toml`. Four environments are recognized:
 
-| Environment | Purpose | RPC URL |
-|-------------|---------|---------|
-| `standalone` | Local development, no external dependencies | `http://localhost:8000/soroban/rpc` |
-| `testnet` | Integration testing, shared Stellar testnet | `https://soroban-testnet.stellar.org` |
-| `futurenet` | Preview of upcoming Stellar features | `https://rpc-futurenet.stellar.org` |
-| `mainnet` | Production | `https://soroban-mainnet.stellar.org` |
+| Environment  | Purpose                                     | RPC URL                               |
+| ------------ | ------------------------------------------- | ------------------------------------- |
+| `standalone` | Local development, no external dependencies | `http://localhost:8000/soroban/rpc`   |
+| `testnet`    | Integration testing, shared Stellar testnet | `https://soroban-testnet.stellar.org` |
+| `futurenet`  | Preview of upcoming Stellar features        | `https://rpc-futurenet.stellar.org`   |
+| `mainnet`    | Production                                  | `https://soroban-mainnet.stellar.org` |
 
 ### Environment promotion path
 
@@ -70,12 +70,12 @@ VITE_STELLAR_RPC_URL=<rpc endpoint>
 
 ### Jobs
 
-| Job | Command | Failure policy |
-|-----|---------|----------------|
-| `test` | `cargo test --lib` + `cargo test --doc` | Blocks merge |
-| `clippy` | `cargo clippy --all-targets --all-features -- -D warnings` | Blocks merge |
-| `fmt` | `cargo fmt -- --check` | Blocks merge |
-| `build` | `cargo build --release --target wasm32-unknown-unknown` | Blocks merge |
+| Job      | Command                                                    | Failure policy |
+| -------- | ---------------------------------------------------------- | -------------- |
+| `test`   | `cargo test --lib` + `cargo test --doc`                    | Blocks merge   |
+| `clippy` | `cargo clippy --all-targets --all-features -- -D warnings` | Blocks merge   |
+| `fmt`    | `cargo fmt -- --check`                                     | Blocks merge   |
+| `build`  | `cargo build --release --target wasm32-unknown-unknown`    | Blocks merge   |
 
 All jobs run in parallel. Cargo dependencies are cached keyed on `Cargo.lock` to keep run times short.
 
@@ -85,6 +85,22 @@ All jobs run in parallel. Cargo dependencies are cached keyed on `Cargo.lock` to
 - Clippy warnings are treated as errors (`-D warnings`). No `#[allow(...)]` suppressions without a comment explaining why.
 - Formatting is enforced by `rustfmt`. Run `cargo fmt` locally before pushing.
 - The WASM build job confirms the contracts compile for the target architecture, not just the host.
+
+### Backend container image
+
+**File:** `.github/workflows/backend-container.yml`
+**Registry:** GitHub Container Registry (GHCR)
+
+The workflow builds the backend image from `apps/backend/Dockerfile` on pull requests
+without publishing. Pushes to `master`, version tags (`v*`), and manual runs publish it to
+`ghcr.io/<owner>/smile4money/backend`. It uses the repository's `GITHUB_TOKEN` with
+`packages: write`; no registry password secret is required.
+
+Published tags include the branch name (and `latest` on the default branch), the full commit
+SHA (`sha-<commit>`), and any pushed version tag. Use the SHA tag to identify the source
+revision; pin the image digest when deployments require strict immutability. For example:
+`ghcr.io/qingqosh/smile4money/backend:sha-<commit>`. The first published package may be
+private; change its visibility in the GitHub package settings if it must be public.
 
 ---
 
@@ -97,6 +113,7 @@ All jobs run in parallel. Cargo dependencies are cached keyed on `Cargo.lock` to
 **GitHub environment:** `testnet` (requires `DEPLOYER_SECRET_KEY` secret)
 
 The workflow:
+
 1. Builds WASM artifacts.
 2. Installs Stellar CLI v22.0.1 (pinned).
 3. Imports the deployer identity from `DEPLOYER_SECRET_KEY`.
@@ -104,6 +121,7 @@ The workflow:
 5. Uploads the resulting `.env` (containing contract IDs) as a workflow artifact.
 
 The deploy script (`scripts/deploy_testnet.sh`) does the following in order:
+
 1. Verifies `stellar` CLI is available and the `deployer` identity exists.
 2. Funds the deployer via Friendbot (no-op if already funded).
 3. Builds both contracts.
@@ -154,11 +172,11 @@ Before any mainnet deployment:
 
 All secrets are managed through GitHub Actions Secrets. No secret values are ever committed to the repository.
 
-| Secret | Scope | Used by |
-|--------|-------|---------|
-| `DEPLOYER_SECRET_KEY` | `testnet` environment | `deploy.yml` — imports deployer identity |
-| `LICHESS_API_TOKEN` | Runtime (Oracle service) | Oracle service `.env` |
-| `CHESSDOTCOM_API_KEY` | Runtime (Oracle service) | Oracle service `.env` |
+| Secret                | Scope                    | Used by                                  |
+| --------------------- | ------------------------ | ---------------------------------------- |
+| `DEPLOYER_SECRET_KEY` | `testnet` environment    | `deploy.yml` — imports deployer identity |
+| `LICHESS_API_TOKEN`   | Runtime (Oracle service) | Oracle service `.env`                    |
+| `CHESSDOTCOM_API_KEY` | Runtime (Oracle service) | Oracle service `.env`                    |
 
 ### Rules
 
@@ -171,12 +189,12 @@ All secrets are managed through GitHub Actions Secrets. No secret values are eve
 
 ## 7. Toolchain and Dependency Pinning
 
-| Tool | Pinned version | Location |
-|------|---------------|----------|
-| Rust | 1.81.0 | `rust-toolchain.toml`, all workflow files |
-| WASM target | `wasm32-unknown-unknown` | `rust-toolchain.toml` |
-| Stellar CLI | v22.0.1 | `deploy.yml` install step |
-| `cargo-audit` | 0.21.0 | `audit.yml` install step |
+| Tool          | Pinned version           | Location                                  |
+| ------------- | ------------------------ | ----------------------------------------- |
+| Rust          | 1.81.0                   | `rust-toolchain.toml`, all workflow files |
+| WASM target   | `wasm32-unknown-unknown` | `rust-toolchain.toml`                     |
+| Stellar CLI   | v22.0.1                  | `deploy.yml` install step                 |
+| `cargo-audit` | 0.21.0                   | `audit.yml` install step                  |
 
 ### Standards
 
@@ -230,27 +248,27 @@ For standalone (local) development, start a local Stellar node and set `STELLAR_
 
 These items are not yet implemented and represent the next infrastructure work to be done:
 
-| Priority | Task | Notes |
-|----------|------|-------|
-| High | Mainnet deploy workflow | `workflow_dispatch` only, separate environment, required reviewers |
-| High | Deployment smoke test | Post-deploy script that invokes a read-only contract function to verify liveness |
-| Medium | Contract event indexer | Index on-chain events for frontend and monitoring use |
-| Medium | Oracle health monitoring | Uptime check with alerting |
-| Medium | `audit.toml` baseline | Document any intentional advisory ignores |
-| Low | Futurenet workflow | Optional; only needed when testing against upcoming protocol changes |
+| Priority | Task                     | Notes                                                                            |
+| -------- | ------------------------ | -------------------------------------------------------------------------------- |
+| High     | Mainnet deploy workflow  | `workflow_dispatch` only, separate environment, required reviewers               |
+| High     | Deployment smoke test    | Post-deploy script that invokes a read-only contract function to verify liveness |
+| Medium   | Contract event indexer   | Index on-chain events for frontend and monitoring use                            |
+| Medium   | Oracle health monitoring | Uptime check with alerting                                                       |
+| Medium   | `audit.toml` baseline    | Document any intentional advisory ignores                                        |
+| Low      | Futurenet workflow       | Optional; only needed when testing against upcoming protocol changes             |
 
 ---
 
 ## 11. File Reference
 
-| Path | Purpose |
-|------|---------|
-| `.github/workflows/ci.yml` | CI — test, clippy, fmt, build |
-| `.github/workflows/deploy.yml` | Automated testnet deployment |
-| `.github/workflows/audit.yml` | Weekly + PR security audit |
-| `scripts/deploy_testnet.sh` | Testnet build + deploy + init script |
-| `scripts/build.sh` | Local build script |
-| `scripts/test.sh` | Local test script |
-| `environments.toml` | Network RPC URLs and passphrases |
-| `.env.example` | Template for environment variables |
-| `rust-toolchain.toml` | Pinned Rust toolchain |
+| Path                           | Purpose                              |
+| ------------------------------ | ------------------------------------ |
+| `.github/workflows/ci.yml`     | CI — test, clippy, fmt, build        |
+| `.github/workflows/deploy.yml` | Automated testnet deployment         |
+| `.github/workflows/audit.yml`  | Weekly + PR security audit           |
+| `scripts/deploy_testnet.sh`    | Testnet build + deploy + init script |
+| `scripts/build.sh`             | Local build script                   |
+| `scripts/test.sh`              | Local test script                    |
+| `environments.toml`            | Network RPC URLs and passphrases     |
+| `.env.example`                 | Template for environment variables   |
+| `rust-toolchain.toml`          | Pinned Rust toolchain                |

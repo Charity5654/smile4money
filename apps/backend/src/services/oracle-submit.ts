@@ -14,8 +14,8 @@
  * - ORACLE_RETRY_MAX_MS: Maximum interval between retries in milliseconds (default: 60000)
  */
 
-import logger from '../logger.js';
-import { DlqEntry, writeToDlq } from '../queue.js';
+import logger from "../logger.js";
+import { updateDlqEntry, writeToDlq, type DlqEntry } from "../queue.js";
 
 /** Configuration for retry behavior. */
 export interface RetryConfig {
@@ -34,7 +34,7 @@ export interface OracleSubmission {
   /** Chess platform game ID. */
   gameId: string;
   /** Game outcome. */
-  result: 'Player1Wins' | 'Player2Wins' | 'Draw';
+  result: "Player1Wins" | "Player2Wins" | "Draw";
 }
 
 /** Handler to check if a result already exists on-chain. */
@@ -53,9 +53,9 @@ export interface SubmissionAttempt {
 /** Load retry configuration from environment. */
 export function loadRetryConfig(): RetryConfig {
   return {
-    maxRetries: parseInt(process.env.ORACLE_MAX_RETRIES ?? '5', 10),
-    baseDelayMs: parseInt(process.env.ORACLE_RETRY_BASE_MS ?? '1000', 10),
-    maxDelayMs: parseInt(process.env.ORACLE_RETRY_MAX_MS ?? '60000', 10),
+    maxRetries: parseInt(process.env.ORACLE_MAX_RETRIES ?? "5", 10),
+    baseDelayMs: parseInt(process.env.ORACLE_RETRY_BASE_MS ?? "1000", 10),
+    maxDelayMs: parseInt(process.env.ORACLE_RETRY_MAX_MS ?? "60000", 10),
   };
 }
 
@@ -74,7 +74,7 @@ export function loadRetryConfig(): RetryConfig {
  */
 export function calculateBackoffDelay(
   attempt: number,
-  config: RetryConfig
+  config: RetryConfig,
 ): number {
   const exponential = config.baseDelayMs * Math.pow(2, attempt);
   return Math.min(exponential, config.maxDelayMs);
@@ -95,7 +95,7 @@ export function calculateBackoffDelay(
 export async function submitWithRetry(
   submission: OracleSubmission,
   handler: (sub: OracleSubmission) => Promise<void>,
-  config: RetryConfig
+  config: RetryConfig,
 ): Promise<DlqEntry | undefined> {
   let lastError: Error | undefined;
 
@@ -105,13 +105,13 @@ export async function submitWithRetry(
       if (attempt > 0) {
         logger.info(
           { matchId: submission.matchId, attempt },
-          'oracle_submit: success after retries'
+          "oracle_submit: success after retries",
         );
       }
       return undefined;
     } catch (err) {
       lastError = err instanceof Error ? err : new Error(String(err));
-      
+
       if (attempt < config.maxRetries) {
         const nextDelay = calculateBackoffDelay(attempt + 1, config);
         logger.warn(
@@ -121,7 +121,7 @@ export async function submitWithRetry(
             nextRetryDelayMs: nextDelay,
             error: lastError.message,
           },
-          'oracle_submit: transient failure, will retry'
+          "oracle_submit: transient failure, will retry",
         );
         await sleep(calculateBackoffDelay(attempt, config));
       }
@@ -129,17 +129,23 @@ export async function submitWithRetry(
   }
 
   // All retries exhausted — write to DLQ
-  const dlqEntry = writeToDlq(submission, lastError?.message ?? 'Unknown error');
+  const dlqEntry = await writeToDlq(
+    submission,
+    lastError?.message ?? "Unknown error",
+  );
+  const attempts = config.maxRetries + 1;
+  const lastAttemptAt = Date.now();
+  await updateDlqEntry(dlqEntry.id, { attempts, lastAttemptAt });
   logger.error(
     {
       matchId: submission.matchId,
       dlqId: dlqEntry.id,
-      attempts: config.maxRetries + 1,
+      attempts,
       lastError: lastError?.message,
     },
-    'oracle_submit: exhausted retries, written to DLQ'
+    "oracle_submit: exhausted retries, written to DLQ",
   );
-  return dlqEntry;
+  return { ...dlqEntry, attempts, lastAttemptAt };
 }
 
 /**
@@ -154,14 +160,14 @@ export async function submitWithRetry(
  */
 export async function retryDlqEntry(
   entry: DlqEntry,
-  handler: (sub: OracleSubmission) => Promise<void>
+  handler: (sub: OracleSubmission) => Promise<void>,
 ): Promise<boolean> {
   try {
     const submission = entry.payload as OracleSubmission;
     await handler(submission);
     logger.info(
       { dlqId: entry.id, totalAttempts: entry.attempts },
-      'oracle_submit: DLQ entry resolved'
+      "oracle_submit: DLQ entry resolved",
     );
     return true;
   } catch (err) {
@@ -171,7 +177,7 @@ export async function retryDlqEntry(
         attempt: entry.attempts,
         error: err instanceof Error ? err.message : String(err),
       },
-      'oracle_submit: DLQ retry failed'
+      "oracle_submit: DLQ retry failed",
     );
     return false;
   }
@@ -197,14 +203,14 @@ export async function submitWithIdempotence(
   submission: OracleSubmission,
   handler: (sub: OracleSubmission) => Promise<void>,
   existenceChecker: ExistenceChecker,
-  config: RetryConfig
+  config: RetryConfig,
 ): Promise<DlqEntry | undefined> {
   try {
     const alreadyExists = await existenceChecker(submission.matchId);
     if (alreadyExists) {
       logger.info(
         { matchId: submission.matchId, gameId: submission.gameId },
-        'oracle_submit: result already exists on-chain, skipping'
+        "oracle_submit: result already exists on-chain, skipping",
       );
       return undefined;
     }
@@ -214,7 +220,7 @@ export async function submitWithIdempotence(
         matchId: submission.matchId,
         error: err instanceof Error ? err.message : String(err),
       },
-      'oracle_submit: existence check failed, proceeding with submission'
+      "oracle_submit: existence check failed, proceeding with submission",
     );
     // Continue with submission attempt even if existence check fails
   }

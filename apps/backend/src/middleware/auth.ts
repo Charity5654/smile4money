@@ -1,5 +1,7 @@
-import { Request, Response, NextFunction } from 'express';
-import jwt, { JsonWebTokenError, TokenExpiredError } from 'jsonwebtoken';
+import { Request, Response, NextFunction } from "express";
+import jwt from "jsonwebtoken";
+
+const { JsonWebTokenError, TokenExpiredError } = jwt;
 
 /**
  * JWT_SECRET is used to sign and verify authentication tokens.
@@ -7,17 +9,17 @@ import jwt, { JsonWebTokenError, TokenExpiredError } from 'jsonwebtoken';
  * If not set, defaults to 'test-secret' for development only.
  * NEVER use default in production.
  */
-const SECRET = process.env.JWT_SECRET || 'test-secret';
+const SECRET = process.env.JWT_SECRET || "test-secret";
 
 // Check if we're in production without a proper secret
-if (process.env.NODE_ENV === 'production' && SECRET === 'test-secret') {
+if (process.env.NODE_ENV === "production" && SECRET === "test-secret") {
   console.warn(
-    'WARNING: JWT_SECRET is not set in production. This is a security vulnerability. ' +
-      'Set JWT_SECRET to a strong random string in your environment variables.',
+    "WARNING: JWT_SECRET is not set in production. This is a security vulnerability. " +
+      "Set JWT_SECRET to a strong random string in your environment variables.",
   );
 }
 
-declare module 'express-serve-static-core' {
+declare module "express-serve-static-core" {
   interface Request {
     address?: string;
   }
@@ -37,26 +39,37 @@ declare module 'express-serve-static-core' {
  * - 401 if token doesn't contain a valid address claim
  */
 export function authenticate(req: Request, res: Response, next: NextFunction) {
-  const auth = req.header('Authorization');
-  if (!auth || !auth.startsWith('Bearer ')) {
-    return res.status(401).json({ error: 'unauthorized', message: 'Missing or invalid Authorization header' });
+  const auth = req.header("Authorization");
+  if (!auth || !auth.startsWith("Bearer ")) {
+    return res.status(401).json({
+      error: "unauthorized",
+      message: "Missing or invalid Authorization header",
+    });
   }
 
   const token = auth.slice(7);
   try {
     const payload = jwt.verify(token, SECRET) as { address?: string };
-    if (!payload || typeof payload.address !== 'string') {
-      return res.status(401).json({ error: 'unauthorized', message: 'Invalid token payload' });
+    if (!payload || typeof payload.address !== "string") {
+      return res
+        .status(401)
+        .json({ error: "unauthorized", message: "Invalid token payload" });
     }
     req.address = payload.address;
     next();
   } catch (error) {
     if (error instanceof TokenExpiredError) {
-      return res.status(401).json({ error: 'unauthorized', message: 'Token has expired' });
+      return res
+        .status(401)
+        .json({ error: "unauthorized", message: "Token has expired" });
     }
     if (error instanceof JsonWebTokenError) {
-      return res.status(401).json({ error: 'unauthorized', message: 'Invalid token' });
+      return res
+        .status(401)
+        .json({ error: "unauthorized", message: "Invalid token" });
     }
-    return res.status(401).json({ error: 'unauthorized', message: 'Authentication failed' });
+    return res
+      .status(401)
+      .json({ error: "unauthorized", message: "Authentication failed" });
   }
 }
