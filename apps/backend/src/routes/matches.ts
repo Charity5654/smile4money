@@ -22,6 +22,9 @@ import { validateMatchInput } from '../services/validation';
 
 export const matchesRouter = Router();
 
+const MATCH_LIST_PROJECTION =
+  '-evidence -submission -resultSubmission -retryHistory -submissionAttempts';
+
 function playerAddress(req: Request): string {
   return (req as AuthenticatedRequest).playerAddress ?? '';
 }
@@ -39,8 +42,12 @@ function limitFor(req: Request): number | undefined {
   return parseLimit(req.query.limit ?? req.query.maxResults);
 }
 
-async function findMatches(req: Request): Promise<MatchRecord[]> {
+async function findMatches(
+  req: Request,
+  includeDetails = false,
+): Promise<MatchRecord[]> {
   let query = Match.find(filterFor(req)).sort({ createdAt: -1, _id: 1 });
+  if (!includeDetails) query = query.select(MATCH_LIST_PROJECTION);
   const limit = limitFor(req);
   if (limit !== undefined) query = query.limit(limit);
   return (await query.lean().exec()) as MatchRecord[];
@@ -62,7 +69,7 @@ async function exportMatches(req: Request, res: Response): Promise<void> {
       format = 'csv';
     }
 
-    const matches = await findMatches(req);
+    const matches = await findMatches(req, true);
     res.setHeader('Content-Disposition', `attachment; filename="matches.${format}"`);
     res.setHeader('X-Total-Count', String(matches.length));
 
@@ -83,6 +90,30 @@ async function listMatches(req: Request, res: Response): Promise<void> {
   try {
     const matches = await findMatches(req);
     res.status(200).json(matches.map(serializeMatch));
+  } catch (error) {
+    failure(res, error);
+  }
+}
+
+async function getMatchDetails(req: Request, res: Response): Promise<void> {
+  const rawMatchId = req.params.matchId;
+  const matchId = Number(rawMatchId);
+  if (!/^\d+$/.test(rawMatchId) || !Number.isSafeInteger(matchId)) {
+    res.status(400).json({ error: 'Invalid matchId' });
+    return;
+  }
+
+  try {
+    const match = await Match.findOne({
+      $and: [filterFor(req), { matchId }],
+    })
+      .lean()
+      .exec();
+    if (!match) {
+      res.status(404).json({ error: 'Match not found' });
+      return;
+    }
+    res.status(200).json(serializeMatch(match));
   } catch (error) {
     failure(res, error);
   }
@@ -207,6 +238,7 @@ matchesRouter.get('/history/export', exportMatches);
 matchesRouter.get('/history/export.:format', exportMatches);
 matchesRouter.get('/history', exportMatches);
 matchesRouter.get('/history.:format', exportMatches);
+matchesRouter.get('/:matchId', getMatchDetails);
 matchesRouter.get('/', listMatches);
 matchesRouter.post('/batch', createBatchMatches);
 matchesRouter.post('/bulk', createBatchMatches);

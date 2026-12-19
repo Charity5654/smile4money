@@ -1,4 +1,5 @@
 import mongoose, { Schema, type Model } from 'mongoose';
+import { profileMongoQueries } from '../services/mongo-query-profiler.js';
 
 export interface MatchRecord {
   matchId?: number;
@@ -68,6 +69,8 @@ const matchSchema = new Schema<MatchRecord>(
   },
   { timestamps: true, strict: false, collection: 'matches' },
 );
+
+profileMongoQueries(matchSchema, 'matches');
 
 export const Match: Model<MatchRecord> =
   (mongoose.models.Match as Model<MatchRecord>) ?? mongoose.model<MatchRecord>('Match', matchSchema);
