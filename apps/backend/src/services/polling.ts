@@ -15,6 +15,7 @@
  */
 
 import logger from '../logger.js';
+import { matchMetrics, type MatchMetrics } from './match-metrics.js';
 import type { MatchResult, GameResult } from '../fetchers/lichess.js';
 
 /** Used when POLLING_INTERVAL_MS is unset. */
@@ -91,6 +92,8 @@ export interface GamePoller {
 }
 
 export interface PollingConfig {
+  /** Match completion counters used by the metrics endpoint. */
+  matchMetrics?: MatchMetrics;
   /** Base polling interval in milliseconds. Defaults to 30 000. */
   pollingIntervalMs?: number;
   /** Maximum polling attempts before the job is moved to DLQ. Defaults to 1440 (~12 h at 30 s intervals). */
@@ -353,6 +356,7 @@ export class PollingWorker {
       backoffMultiplier: config.backoffMultiplier ?? 1.0, // No backoff by default
       defaultTimeoutLedgers: config.defaultTimeoutLedgers ?? DEFAULT_TIMEOUT_LEDGERS,
       getCurrentLedger: config.getCurrentLedger,
+      matchMetrics: config.matchMetrics ?? matchMetrics,
       onGameCompleted: config.onGameCompleted,
       onMaxAttemptsExceeded: config.onMaxAttemptsExceeded,
     };
@@ -605,7 +609,9 @@ export class PollingWorker {
       try {
         if (status.decisionId === undefined) await this.config.onGameCompleted(job, status.result);
         else await this.config.onGameCompleted(job, status.result, status.decisionId);
+        this.config.matchMetrics?.recordSuccess(job.matchId);
       } catch (callbackErr) {
+        this.config.matchMetrics?.recordFailure(job.matchId);
         logger.error(
           {
             match_id: job.matchId,
@@ -634,6 +640,7 @@ export class PollingWorker {
         );
 
         this.store.removeJob(job.id);
+        this.config.matchMetrics?.recordFailure(job.matchId);
 
         try {
           await this.config.onMaxAttemptsExceeded(job, status.reason);

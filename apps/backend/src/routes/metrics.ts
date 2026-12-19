@@ -1,5 +1,6 @@
 import { Router } from "express";
 import { httpMetrics, type HttpMetrics } from "../services/http-metrics.js";
+import { matchMetrics, type MatchMetrics } from "../services/match-metrics.js";
 import type { DlqEntry } from "../store/persistent-queue-store.js";
 
 const RETRY_ATTEMPT_BUCKETS = [0, 1, 2, 3, 5, 10, 25, 50, 100];
@@ -169,11 +170,9 @@ export function createMetricsRouter(
   },
   metrics: HttpMetrics = httpMetrics,
   loadProviderHealth: () => Promise<ProviderHealthSnapshot[]> = async () => {
-    const { getProviderHealthSnapshots } = await import(
-      "../services/provider-health.js"
-    );
-    return getProviderHealthSnapshots();
+    return [];
   },
+  matchMetricsInstance: MatchMetrics = matchMetrics,
 ) {
   const router = Router();
 
@@ -187,7 +186,7 @@ export function createMetricsRouter(
       return res
         .status(200)
         .send(
-          `${metrics.render()}${renderDlqMetrics(entries)}${renderProviderMetrics(providerHealth)}`,
+          `${metrics.render()}${renderDlqMetrics(entries)}${renderProviderMetrics(providerHealth)}${matchMetricsInstance.render()}`,
         );
     } catch (error) {
       return next(error);

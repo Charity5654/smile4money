@@ -23,6 +23,7 @@ import {
   closeCredentialStore,
 } from './services/credential-store.js';
 import logger from './logger.js';
+import { matchMetrics } from './services/match-metrics.js';
 
 const port = Number(process.env.PORT || 4000);
 
@@ -152,6 +153,7 @@ async function main() {
       // contract's on-chain timeout_ledgers window and move it to DLQ
       // instead of polling a match no payout can still reach.
       getCurrentLedger,
+      matchMetrics: matchMetrics,
       onGameCompleted: async (job, result, decisionId) => {
         logger.info(
           {

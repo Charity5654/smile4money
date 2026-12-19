@@ -2,6 +2,7 @@ import { isMatchState } from "../store/match-store.js";
 import type { MatchState, MatchStorePort } from "../store/match-store.js";
 import type { ChainMatch } from "./oracle-submit.js";
 import logger from "../logger.js";
+import { matchMetrics } from "./match-metrics.js";
 
 export interface MatchStateReader {
   getMatch(matchId: number): Promise<ChainMatch>;
@@ -44,6 +45,11 @@ export async function syncMatchStates(
       }
       const change = await store.updateMatchState(match.matchId, state);
       if (change) {
+        if (state === "Completed") {
+          matchMetrics.recordSuccess(match.matchId);
+        } else if (state === "Cancelled") {
+          matchMetrics.recordFailure(match.matchId);
+        }
         logger.info(
           {
             match_id: match.matchId,
