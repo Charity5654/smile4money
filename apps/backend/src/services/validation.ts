@@ -4,6 +4,7 @@ export interface MatchInput {
   token: string;
   gameId: string;
   platform: string;
+  custodial?: boolean;
 }
 
 export interface ValidationIssue {
@@ -18,10 +19,30 @@ export type ValidationResult =
 const ALLOWED_PLATFORMS = ['lichess', 'chessdotcom', 'chess.com'];
 const GAME_ID_PATTERN = /^[A-Za-z0-9._-]+$/;
 
+/**
+ * Pre-approved custodial wallet addresses (e.g. Ledger custody services).
+ * Configured via CUSTODIAL_WALLET_ALLOWLIST as a comma-separated list of addresses.
+ */
+export function getCustodialWalletAllowlist(): string[] {
+  const raw = process.env.CUSTODIAL_WALLET_ALLOWLIST ?? '';
+  return raw
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+}
+
+export function isCustodialWallet(address: string): boolean {
+  if (typeof address !== 'string' || !address.trim()) return false;
+  const normalized = address.trim();
+  return getCustodialWalletAllowlist().some(
+    (allowed) => allowed.toLowerCase() === normalized.toLowerCase(),
+  );
+}
+
 export function validateMatchInput(input: unknown, address: string): ValidationResult {
   const body = (input ?? {}) as Record<string, unknown>;
   const errors: ValidationIssue[] = [];
-  const { player2, stakeAmount, token, gameId, platform } = body;
+  const { player2, stakeAmount, token, gameId, platform, custodial } = body;
 
   if (typeof player2 !== 'string' || !player2.trim()) {
     errors.push({ field: 'player2', message: 'player2 is required' });
@@ -49,6 +70,22 @@ export function validateMatchInput(input: unknown, address: string): ValidationR
     errors.push({ field: 'player2', message: 'A player cannot create a match against themselves' });
   }
 
+  // Custodial wallets are pre-approved addresses that participate without a
+  // private-key signature. They must be present in the configured allowlist.
+  let isCustodial = false;
+  if (custodial !== undefined && typeof custodial !== 'boolean') {
+    errors.push({ field: 'custodial', message: 'custodial must be a boolean' });
+  } else if (custodial === true) {
+    if (typeof address !== 'string' || !isCustodialWallet(address)) {
+      errors.push({
+        field: 'custodial',
+        message: 'custodial wallet address is not in the pre-approved allowlist',
+      });
+    } else {
+      isCustodial = true;
+    }
+  }
+
   if (errors.length) return { ok: false, errors };
 
   return {
@@ -59,6 +96,7 @@ export function validateMatchInput(input: unknown, address: string): ValidationR
       token: token as string,
       gameId: gameId as string,
       platform: (platform as string).toLowerCase(),
+      ...(isCustodial ? { custodial: true } : {}),
     },
   };
 }

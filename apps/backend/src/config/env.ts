@@ -428,6 +428,15 @@ export interface Env {
    * verification for critical operations must refuse to run without it.
    */
   requestSigningSecret: string;
+
+  /**
+   * Pre-approved custodial wallet addresses (#2556).
+   *
+   * Sourced from CUSTODIAL_WALLET_ADDRESSES, a comma-separated list of
+   * Stellar public keys (e.g. "GABC...,GDEF..."). Empty when unset, in which
+   * case no custodial wallets are permitted.
+   */
+  custodialWalletAddresses: string[];
 }
 
 /**
@@ -516,6 +525,10 @@ function loadEnv(): Env {
       .filter((origin) => origin.length > 0),
     sessionTtlMs: parsePositiveInt('SESSION_TTL_MS', DEFAULT_SESSION_TTL_MS),
     requestSigningSecret: parseString('REQUEST_SIGNING_SECRET', ''),
+    custodialWalletAddresses: parseString('CUSTODIAL_WALLET_ADDRESSES', '')
+      .split(',')
+      .map((address) => address.trim())
+      .filter((address) => address.length > 0),
   };
 }
 

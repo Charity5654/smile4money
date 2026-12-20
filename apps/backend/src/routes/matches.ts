@@ -19,6 +19,12 @@ import {
   type ExportFormat,
 } from '../services/export';
 import { validateMatchInput } from '../services/validation';
+import {
+  adjournMatch,
+  isCustodialAddress,
+  resumeMatch,
+  type MatchServiceResult,
+} from '../services/match-service';
 
 export const matchesRouter = Router();
 
@@ -96,7 +102,8 @@ async function createMatch(req: Request, res: Response): Promise<void> {
     }
 
     const address = playerAddress(req);
-    const result = validateMatchInput(req.body, address);
+    const custodial = isCustodialAddress(address);
+    const result = validateMatchInput(req.body, address, { custodial });
     if (!result.ok) {
       res.status(400).json({ error: result.errors[0].message, errors: result.errors });
       return;
@@ -118,6 +125,7 @@ async function createMatch(req: Request, res: Response): Promise<void> {
       gameId,
       platform,
       state: 'Pending',
+      custodial: custodial || isCustodialAddress(player2),
     });
 
     res.status(201).json(serializeMatch(created));
@@ -199,7 +207,35 @@ async function createBatchMatches(req: Request, res: Response): Promise<void> {
   }
 }
 
+function sendServiceResult(res: Response, result: MatchServiceResult): void {
+  if (!result.ok) {
+    res.status(result.status).json({ error: result.error });
+    return;
+  }
+  res.status(result.status).json(serializeMatch(result.match));
+}
+
+async function adjournMatchHandler(req: Request, res: Response): Promise<void> {
+  try {
+    const result = await adjournMatch(req.params.matchId, playerAddress(req));
+    sendServiceResult(res, result);
+  } catch (error) {
+    failure(res, error);
+  }
+}
+
+async function resumeMatchHandler(req: Request, res: Response): Promise<void> {
+  try {
+    const result = await resumeMatch(req.params.matchId, playerAddress(req));
+    sendServiceResult(res, result);
+  } catch (error) {
+    failure(res, error);
+  }
+}
+
 matchesRouter.use(requireAuth);
+matchesRouter.post('/:matchId/adjourn', adjournMatchHandler);
+matchesRouter.post('/:matchId/resume', resumeMatchHandler);
 matchesRouter.get('/export', exportMatches);
 matchesRouter.get('/export.:format', exportMatches);
 matchesRouter.get('/export/:format', exportMatches);
@@ -215,4 +251,6 @@ matchesRouter.post('/', createMatch);
 
 export const exportMatchesHandler = exportMatches;
 export const createBatchMatchesHandler = createBatchMatches;
+export const adjournMatchHandlerExport = adjournMatchHandler;
+export const resumeMatchHandlerExport = resumeMatchHandler;
 export default matchesRouter;

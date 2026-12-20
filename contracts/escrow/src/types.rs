@@ -96,6 +96,11 @@ pub enum MatchState {
     /// The funds are still held by the escrow; `retry_payout` finishes the
     /// payout and moves the match to `Completed`.
     PayoutFailed,
+
+    /// The game has been adjourned (postponed) and will be resumed later
+    /// (#2554). Funds remain in escrow; the match returns to
+    /// [`Active`](MatchState::Active) once resumed.
+    Adjourned,
 }
 
 /// The chess platform on which the game is being played.
@@ -313,6 +318,18 @@ pub struct Match {
     /// The token's `decimals()` when the match was created (#2072). The stake
     /// is in units of this precision; payouts convert if the token changes.
     pub token_decimals: u32,
+
+    /// The ledger sequence number at which the match was adjourned (#2554).
+    ///
+    /// Set when the match transitions to [`MatchState::Adjourned`]. `None`
+    /// when the match is not currently adjourned.
+    pub adjourned_ledger: Option<u32>,
+
+    /// The number of times this match has been adjourned and resumed (#2554).
+    ///
+    /// Incremented each time the match is resumed from
+    /// [`MatchState::Adjourned`] back to [`MatchState::Active`].
+    pub resumption_count: u32,
 }
 
 /// The admin-configured stake range for new matches (#2059), in the token's
@@ -611,6 +628,13 @@ pub enum DataKey {
 
     /// The `n`th [`PayoutEntry`] of an address, written once (#2068).
     PayoutHistory(Address, u32),
+
+    /// Whether an address is a pre-approved custodial wallet (#2556).
+    ///
+    /// Presence of the key means "allowed"; absence means "rejected". Seeded
+    /// by the admin via the custodial allowlist entry points. Stored in
+    /// **persistent** storage.
+    CustodialAddress(Address),
 }
 
 /// The name `lib.rs` uses for [`Role`].

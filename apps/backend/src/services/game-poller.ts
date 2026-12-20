@@ -43,6 +43,25 @@ export class ChessPlatformPoller implements GamePoller {
    */
   async poll(job: PollJob): Promise<PollJobStatus> {
     try {
+      if (this.matches) {
+        const match = await this.matches.findByGameId(job.gameId);
+        if (match && match.status === 'adjourned') {
+          logger.info(
+            {
+              match_id: job.matchId,
+              game_id: job.gameId,
+              platform: job.platform,
+              adjourned_at: match.adjournedAt ?? null,
+              resumption_url: match.resumptionUrl ?? null,
+            },
+            'game_poll_skipped_adjourned',
+          );
+          return {
+            status: 'in_progress',
+            reason: 'Game adjourned; polling paused until resumption is recorded',
+          };
+        }
+      }
       if (this.matches && this.evidence) {
         const verified = await verifyGameResult(
           this.matches,
@@ -95,28 +114,34 @@ export class ChessPlatformPoller implements GamePoller {
 
       // Check if game is still in progress
       if (result.result === null) {
+        const isAdjourned = result.status === 'adjourned';
         logger.info(
           {
             match_id: job.matchId,
             game_id: job.gameId,
             platform: job.platform,
             status: result.status,
+            adjourned: isAdjourned,
           },
-          'game_still_in_progress',
+          isAdjourned ? 'game_adjourned' : 'game_still_in_progress',
         );
 
         return {
           status: 'in_progress',
+          ...(isAdjourned
+            ? { reason: 'Game adjourned; polling paused until resumption is recorded' }
+            : {}),
         };
       }
 
-      // Game completed
+      // Game completed (including resumed games that finished after resumption)
       logger.info(
         {
           match_id: job.matchId,
           game_id: job.gameId,
           platform: job.platform,
           result: result.result,
+          status: result.status,
         },
         'game_completed',
       );

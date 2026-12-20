@@ -30,6 +30,9 @@ export interface MatchRecord {
   lastAttemptAt?: Date;
   depositedByPlayer1?: boolean;
   depositedByPlayer2?: boolean;
+  adjournedAt?: Date;
+  resumptionUrl?: string;
+  custodialWallet?: boolean;
   createdAt?: Date;
   updatedAt?: Date;
 }
@@ -65,6 +68,9 @@ const matchSchema = new Schema<MatchRecord>(
     lastAttemptAt: { type: Date },
     depositedByPlayer1: { type: Boolean },
     depositedByPlayer2: { type: Boolean },
+    adjournedAt: { type: Date },
+    resumptionUrl: { type: String },
+    custodialWallet: { type: Boolean, default: false },
   },
   { timestamps: true, strict: false, collection: 'matches' },
 );

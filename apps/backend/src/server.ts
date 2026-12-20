@@ -18,6 +18,7 @@ import { createShutdownHandler } from './shutdown.js';
 import { resolveNetworkConfig } from './config/network.js';
 import { startMatchStateSync } from './services/match-state-sync.js';
 import { startWebhookRetryWorker } from './services/webhooks.js';
+import { attachMatchWebSocketServer } from './services/match-websocket.js';
 import {
   initializeCredentialStore,
   closeCredentialStore,
@@ -213,6 +214,11 @@ async function main() {
       );
     });
 
+    // #2555 — attach the WebSocket server for live match updates on the
+    // /ws/matches upgrade path and broadcast match state changes to clients.
+    const matchWebSocket = attachMatchWebSocketServer(server, matchStore, logger);
+    logger.info({ path: '/ws/matches' }, 'match_websocket_server_attached');
+
     // Graceful shutdown (#1719) — see shutdown.ts for the full sequencing
     // rationale (stop accepting new connections, drain in-flight work, close
     // stores, force-exit on timeout).
@@ -225,6 +231,7 @@ async function main() {
         await Promise.all([
           stopWebhookRetryWorker(),
           stopMatchStateSync?.(),
+          matchWebSocket.close(),
         ]);
       },
       closeQueue,

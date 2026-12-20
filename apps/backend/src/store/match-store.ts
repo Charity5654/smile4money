@@ -35,15 +35,37 @@ export interface MatchRecord {
   disputeDeadline?: number;
   /** #2137 — why the match was cancelled, when state is 'Cancelled'. */
   cancellationReason?: CancellationReason;
+  /**
+   * #2554 — timestamp (epoch ms) at which the match was adjourned (postponed).
+   * Set while the match is in the 'Adjourned' state and cleared on resumption.
+   */
+  adjournedAt?: number;
+  /**
+   * #2554 — URL at which the adjourned game can be resumed (e.g. the
+   * platform's resume link). Set while the match is adjourned.
+   */
+  resumptionUrl?: string;
+  /**
+   * #2556 — true when the match was funded from a pre-approved custodial
+   * wallet address rather than a player-held private key.
+   */
+  custodialWallet?: boolean;
 }
 
-export type MatchState = 'Pending' | 'Active' | 'PendingResult' | 'Completed' | 'Cancelled';
+export type MatchState =
+  | 'Pending'
+  | 'Active'
+  | 'PendingResult'
+  | 'Completed'
+  | 'Cancelled'
+  | 'Adjourned';
 const MATCH_STATE_VALUES = new Set<string>([
   'Pending',
   'Active',
   'PendingResult',
   'Completed',
   'Cancelled',
+  'Adjourned',
 ]);
 
 export function isMatchState(value: unknown): value is MatchState {
@@ -116,6 +138,8 @@ export interface CreateMatchPayload {
   token: string;
   gameId: string;
   platform: string;
+  /** #2556 — fund the match from a pre-approved custodial wallet address. */
+  custodialWallet?: boolean;
 }
 
 export interface MatchFilter {
@@ -160,6 +184,12 @@ export interface MatchStorePort {
   queryMatches(options?: MatchQueryOptions): Promise<MatchQueryResult>;
   getMatchStatistics(): Promise<MatchStatistics>;
   updateMatchState(matchId: number, state: MatchState): Promise<MatchStateChange | null>;
+  /** #2554 — adjourn (postpone) an in-progress match, recording a resumption URL. */
+  adjournMatch(matchId: number, resumptionUrl?: string): Promise<MatchStateChange | null>;
+  /** #2554 — resume a previously adjourned match, clearing adjournment metadata. */
+  resumeMatch(matchId: number): Promise<MatchStateChange | null>;
+  /** #2554 — list all currently adjourned matches for the resumption poller. */
+  listAdjournedMatches(): Promise<MatchRecord[]>;
   createWebhookSubscription(
     input: Omit<WebhookSubscription, 'createdAt'>,
   ): Promise<WebhookSubscription>;
@@ -234,6 +264,7 @@ export class MatchStore implements MatchStorePort {
       platform: payload.platform,
       state: 'Pending',
       identityHash,
+      ...(payload.custodialWallet ? { custodialWallet: true } : {}),
     };
 
     this.matches.set(this.nextId, record);
@@ -270,6 +301,12 @@ export class MatchStore implements MatchStorePort {
   async listMatchesForStateSync(): Promise<MatchRecord[]> {
     return [...this.matches.values()]
       .filter((match) => match.state !== 'Completed' && match.state !== 'Cancelled')
+      .map((match) => ({ ...match }));
+  }
+
+  async listAdjournedMatches(): Promise<MatchRecord[]> {
+    return [...this.matches.values()]
+      .filter((match) => match.state === 'Adjourned')
       .map((match) => ({ ...match }));
   }
 
@@ -412,6 +449,90 @@ export class MatchStore implements MatchStorePort {
       }
     }
     return { match: { ...match }, previousState, state };
+  }
+
+  async adjournMatch(matchId: number, resumptionUrl?: string): Promise<MatchStateChange | null> {
+    const match = this.matches.get(matchId);
+    if (!match || match.state === 'Adjourned') return null;
+    if (match.state === 'Completed' || match.state === 'Cancelled') return null;
+    const previousState = match.state;
+    match.state = 'Adjourned';
+    match.adjournedAt = Date.now();
+    if (resumptionUrl !== undefined) {
+      match.resumptionUrl = resumptionUrl;
+    } else {
+      delete match.resumptionUrl;
+    }
+    delete match.cancellationReason;
+    const eventId = randomUUID();
+    const payload = JSON.stringify({
+      id: eventId,
+      type: 'match.state_changed',
+      occurredAt: new Date().toISOString(),
+      data: {
+        matchId,
+        gameId: match.gameId,
+        previousState,
+        state: 'Adjourned',
+        adjournedAt: match.adjournedAt,
+        ...(match.resumptionUrl !== undefined ? { resumptionUrl: match.resumptionUrl } : {}),
+      },
+    });
+    for (const subscription of this.webhookSubscriptions.values()) {
+      if (subscription.matchId === matchId) {
+        const id = randomUUID();
+        this.webhookDeliveries.set(id, {
+          id,
+          eventId,
+          subscriptionId: subscription.id,
+          url: subscription.url,
+          secret: subscription.secret,
+          payload,
+          attempts: 0,
+          nextAttemptAt: Date.now(),
+          delivered: false,
+        });
+      }
+    }
+    return { match: { ...match }, previousState, state: 'Adjourned' };
+  }
+
+  async resumeMatch(matchId: number): Promise<MatchStateChange | null> {
+    const match = this.matches.get(matchId);
+    if (!match || match.state !== 'Adjourned') return null;
+    const previousState = match.state;
+    match.state = 'Active';
+    delete match.adjournedAt;
+    delete match.resumptionUrl;
+    const eventId = randomUUID();
+    const payload = JSON.stringify({
+      id: eventId,
+      type: 'match.state_changed',
+      occurredAt: new Date().toISOString(),
+      data: {
+        matchId,
+        gameId: match.gameId,
+        previousState,
+        state: 'Active',
+      },
+    });
+    for (const subscription of this.webhookSubscriptions.values()) {
+      if (subscription.matchId === matchId) {
+        const id = randomUUID();
+        this.webhookDeliveries.set(id, {
+          id,
+          eventId,
+          subscriptionId: subscription.id,
+          url: subscription.url,
+          secret: subscription.secret,
+          payload,
+          attempts: 0,
+          nextAttemptAt: Date.now(),
+          delivered: false,
+        });
+      }
+    }
+    return { match: { ...match }, previousState, state: 'Active' };
   }
 
   async createWebhookSubscription(
