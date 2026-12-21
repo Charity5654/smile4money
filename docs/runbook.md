@@ -18,6 +18,7 @@
 7. [Contact Escalation List](#7-contact-escalation-list)
 8. [Production Readiness Gates](#8-production-readiness-gates)
 9. [Database Recovery](#9-database-recovery)
+10. [Full Infrastructure Recovery](disaster-recovery.md)
 
 ---
 
@@ -331,7 +332,7 @@ See [§5 Unpausing the Contract](#5-unpausing-the-contract) for the unpause comm
 
 ---
 
-> **Related procedures:** [publish incident updates on the status page](status-page.md#owner-and-update-procedure) during any incident; [respond to storage alarms](storage-capacity.md#responding-to-an-alarm); [restore the queue database without stopping the backend](live-restore.md).
+> **Related procedures:** [publish incident updates on the status page](status-page.md#owner-and-update-procedure) during any incident; [respond to storage alarms](storage-capacity.md#responding-to-an-alarm); [restore the queue database without stopping the backend](live-restore.md); [recover from full infrastructure failure](disaster-recovery.md).
 
 ---
 
@@ -698,27 +699,30 @@ manual run asks for the record's path. Merge the record (and so the decision) be
 ## 9. Database Recovery
 
 **When to use:** The oracle database is lost, corrupted, or unreachable and must be restored from
-backup. The full backup schedule, storage layout and step-by-step restore commands live in
+backup. The backup requirements, storage layout and step-by-step restore commands live in
 [Oracle Database Recovery](oracle-db-recovery.md); this section defines the objectives, the
-quarterly drill and the owner.
+quarterly drill and the owner. For host, region, frontend, or deployment-access loss, follow the
+[full Disaster Recovery Plan](disaster-recovery.md).
 
 ### 9.1 Recovery objectives
 
 | Objective | Target | Meaning |
 |---|---|---|
-| **RTO** (recovery time objective) | **30 minutes** | From the decision to restore until the backend is serving traffic again with the restored database. |
-| **RPO** (recovery point objective) | **1 hour** | At most one hour of data may be lost; backups are taken at least hourly. |
+| **RTO** (recovery time objective) | **30 minutes** | Target from the decision to restore until the backend is serving traffic again with the restored database. |
+| **RPO** (recovery point objective) | **1 hour** | Target only if verified backups are actually taken at least hourly and copied off-host; see the known gaps in the [Disaster Recovery Plan](disaster-recovery.md#7-prerequisites-and-known-gaps). |
 
 If a restore is projected to exceed the RTO, escalate per [§7](#7-contact-escalation-list) and
 record the overrun in the drill log and the post-incident report ([§6](#6-post-incident-report-template)).
 
 ### 9.2 Quarterly recovery drill
 
-Run this drill **every quarter** on a non-production copy of the newest backup. Record the result
-in the drill log below.
+Run this drill **every quarter** on a non-production copy of the newest off-host backup. Record
+the result in the drill log below. The CLI currently has no `decrypt` or `verifyRestore` command;
+do not treat a drill as passed until encrypted backups can be decrypted and restored with an
+operator-usable, tested procedure (see the [Disaster Recovery Plan](disaster-recovery.md)).
 
-- [ ] Run `db-backup verify` on the newest backup and confirm it passes integrity checks.
-- [ ] Run the `verifyRestore` rehearsal against a scratch database and confirm it completes.
+- [ ] Decrypt the newest encrypted backup using the approved procedure, then run `db-backup verify` and confirm it passes integrity checks.
+- [ ] Restore the backup to an isolated scratch database and run the integrity and schema-version checks.
 - [ ] Confirm restored row counts match the source (matches, results, DLQ entries).
 - [ ] Confirm the backend starts against the restored database and the retry worker drains the DLQ.
 - [ ] Record the drill date, duration (against the 30-minute RTO) and outcome in the drill log.

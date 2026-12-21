@@ -30,6 +30,10 @@ export interface MatchRecord {
   lastAttemptAt?: Date;
   depositedByPlayer1?: boolean;
   depositedByPlayer2?: boolean;
+  handicapType?: string;
+  handicapValue?: number;
+  handicapSide?: string;
+  handicapDescription?: string;
   createdAt?: Date;
   updatedAt?: Date;
 }
@@ -65,6 +69,10 @@ const matchSchema = new Schema<MatchRecord>(
     lastAttemptAt: { type: Date },
     depositedByPlayer1: { type: Boolean },
     depositedByPlayer2: { type: Boolean },
+    handicapType: { type: String, enum: ['none', 'odds', 'material'], default: 'none' },
+    handicapValue: { type: Number },
+    handicapSide: { type: String, enum: ['player1', 'player2', 'alternating'] },
+    handicapDescription: { type: String },
   },
   { timestamps: true, strict: false, collection: 'matches' },
 );

@@ -48,17 +48,12 @@ Run formatters and lints before opening a PR:
 cargo fmt --all
 cargo fmt --all --check
 cargo clippy -- -D warnings
-
-cd apps/frontend
-npm ci
-npm run format
-npm run format:check
-
-cd ../backend
-npm ci
-npm run format
-npm run format:check
+cd apps/frontend && npm run lint
 ```
+
+Follow the layer-specific conventions in [ERROR_HANDLING.md](./ERROR_HANDLING.md).
+The frontend ESLint check rejects non-`Error` throws, empty catches, and
+catch-and-rethrow wrappers.
 
 ## Branch Naming
 

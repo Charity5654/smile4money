@@ -61,6 +61,17 @@ describe('fetchLichessResult', () => {
     expect(result.result).toBeNull();
   });
 
+  it('distinguishes an aborted game from one still in progress', async () => {
+    mockedAxios.get = vi.fn().mockResolvedValue({
+      status: 200,
+      data: { ...BASE_GAME, status: 'aborted', winner: undefined },
+    });
+
+    const result = await fetchLichessResult('abc123');
+    expect(result.status).toBe('cancelled');
+    expect(result.result).toBeNull();
+  });
+
   it('throws GameNotFoundError on 404', async () => {
     mockedAxios.get = vi.fn().mockResolvedValue({ status: 404, data: {} });
 

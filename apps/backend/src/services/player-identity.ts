@@ -43,7 +43,7 @@ import { randomBytes } from 'node:crypto';
 import { Keypair } from '@stellar/stellar-sdk';
 import axios from 'axios';
 import { traceHeaders } from '../tracing/trace-context.js';
-import type { GameResult } from '../fetchers/lichess.js';
+import type { GameResult, MatchResult } from '../fetchers/lichess.js';
 import type { MatchRecord } from '../store/match-store.js';
 
 const LINK_NONCE_TTL_MS = 5 * 60 * 1000;
@@ -141,6 +141,24 @@ export interface PlayerIdentityMap {
 export interface VerificationResult {
   valid: boolean;
   error?: string;
+  /**
+   * Set when `valid`: true when player 1 played black, so the provider's
+   * white/black result must be flipped before it is settled (#2517).
+   */
+  colorsSwapped?: boolean;
+}
+
+/**
+ * Express a provider result (white = "Player1Wins") from the match's point of
+ * view, given whether player 1 played black (#2517). Without this, a swapped
+ * game would pay the wrong player.
+ */
+export function orientResultToMatch(
+  result: MatchResult | null,
+  colorsSwapped: boolean,
+): MatchResult | null {
+  if (result === null || !colorsSwapped || result === 'Draw') return result;
+  return result === 'Player1Wins' ? 'Player2Wins' : 'Player1Wins';
 }
 
 /**
@@ -153,7 +171,8 @@ export interface VerificationResult {
  *
  * # Returns
  *
- * - `{ valid: true }` if players match
+ * - `{ valid: true, colorsSwapped }` if players match (`colorsSwapped` is
+ *   true when player 1 played black; see `orientResultToMatch`)
  * - `{ valid: false, error: "..." }` if verification fails
  *
  * # Verification Logic
@@ -213,7 +232,7 @@ export function verifyPlayerIdentities(
 
   // Check for exact match: white=player1, black=player2
   if (whiteNorm === player1Norm && blackNorm === player2Norm) {
-    return { valid: true };
+    return { valid: true, colorsSwapped: false };
   }
 
   // Check for swapped match: white=player2, black=player1
@@ -221,7 +240,7 @@ export function verifyPlayerIdentities(
   // The result will be interpreted differently (player2 wins → player1 wins),
   // but the game involves the correct players.
   if (whiteNorm === player2Norm && blackNorm === player1Norm) {
-    return { valid: true };
+    return { valid: true, colorsSwapped: true };
   }
 
   // If neither exact nor swapped matches, the players don't correspond
