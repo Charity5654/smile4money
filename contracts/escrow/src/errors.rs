@@ -46,6 +46,7 @@ pub use smile4money_common::SharedError;
 /// | 27   | InvalidAddress        |         | a player address is invalid (zero address / burn address) |
 /// | 28   | DisputeWindowExpired  |         | override_result called after the dispute window expired |
 /// | 35   | TimeoutNotReached     |         | active match timeout has not elapsed yet          |
+/// | 51   | MatchLocked           |         | a concurrent state transition holds the match lock |
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -235,6 +236,9 @@ pub enum Error {
 
     /// [E050] `retry_payout` was called for a match whose payout hasn't failed.
     NoFailedPayout = 50,
+
+    /// [E051] A concurrent state transition already holds this match's write lock.
+    MatchLocked = 51,
 }
 
 /// Convert a [`SharedError`] into an escrow [`Error`].

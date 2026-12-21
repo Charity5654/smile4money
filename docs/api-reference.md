@@ -1726,10 +1726,9 @@ backend deletes evidence older than 30 days at startup and every 24 hours; this 
 repository's 30-day match retention policy. The database file is owner-readable
 only on POSIX systems. Restrict host and backup access to the backend service
 account and apply the same 30-day deletion period to database backups.
-Operators can review a match's dispute evidence through
-`GET /api/oracle/evidence?game_id=<gameId>`. This route requires an authenticated
-address listed in `ORACLE_ADMIN_ADDRESSES`; it returns the allow-listed evidence
-bundle, including provider lookup and ledger references. The CLI remains
+Players and other callers can retrieve a match's dispute evidence through
+`GET /api/oracle/evidence/<matchId>`. This public route returns the allow-listed
+evidence bundle, including provider lookup and ledger references. The CLI remains
 available for offline exports.
 
 ## Wallet identity link proof

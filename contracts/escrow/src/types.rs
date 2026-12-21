@@ -468,6 +468,10 @@ pub enum DataKey {
     /// Stored in **persistent** storage.
     Match(u64),
 
+    /// Temporary per-match write lock used while a state transition is
+    /// persisted. The key is removed before the invocation completes.
+    MatchLock(u64),
+
     /// Running counter that tracks the total number of matches created.
     ///
     /// Incremented atomically by [`create_match`](crate::EscrowContract::create_match)

@@ -457,15 +457,23 @@ impl EscrowContract {
         Ok(())
     }
 
-    fn store_match(env: &Env, m: &Match) {
+    fn store_match(env: &Env, m: &Match) -> Result<(), Error> {
         let storage = env.storage().persistent();
         let match_key = DataKey::Match(m.id);
         let game_id_key = DataKey::GameId(m.game_id.clone());
+        let lock_key = DataKey::MatchLock(m.id);
+
+        if storage.has(&lock_key) {
+            return Err(Error::MatchLocked);
+        }
+        storage.set(&lock_key, &true);
 
         storage.set(&match_key, m);
         storage.extend_ttl(&match_key, MATCH_TTL_LEDGERS, MATCH_TTL_LEDGERS);
         storage.set(&game_id_key, &m.id);
         storage.extend_ttl(&game_id_key, MATCH_TTL_LEDGERS, MATCH_TTL_LEDGERS);
+        storage.remove(&lock_key);
+        Ok(())
     }
 
     fn publish_state_transition(
@@ -530,7 +538,7 @@ impl EscrowContract {
 
         m.state = MatchState::Cancelled;
         m.cancelled_ledger = Some(current);
-        Self::store_match(env, &m);
+        Self::store_match(env, &m)?;
         Self::bump_instance_ttl(env);
 
         Self::publish_state_transition(
@@ -900,7 +908,7 @@ impl EscrowContract {
             token_decimals,
         };
 
-        Self::store_match(&env, &m);
+        Self::store_match(&env, &m)?;
         let next_id = id.checked_add(1).ok_or(Error::Overflow)?;
         env.storage().instance().set(&DataKey::MatchCount, &next_id);
         Self::bump_instance_ttl(&env);
@@ -1054,7 +1062,7 @@ impl EscrowContract {
             (match_id, player, m.stake_amount, player_label),
         );
 
-        Self::store_match(&env, &m);
+        Self::store_match(&env, &m)?;
         Self::bump_instance_ttl(&env);
 
         Ok(())
@@ -1124,7 +1132,7 @@ impl EscrowContract {
         m.pending_result_ledger = Some(env.ledger().sequence());
         m.pending_winner = OptionalWinner::Some(winner.clone());
 
-        Self::store_match(&env, &m);
+        Self::store_match(&env, &m)?;
         Self::bump_instance_ttl(&env);
 
         Self::publish_state_transition(
@@ -1205,7 +1213,7 @@ impl EscrowContract {
         }
         m.pending_winner = OptionalWinner::Some(new_winner.clone());
 
-        Self::store_match(&env, &m);
+        Self::store_match(&env, &m)?;
         Self::bump_instance_ttl(&env);
 
         env.events().publish(
@@ -1309,7 +1317,7 @@ impl EscrowContract {
         // #2063: the escrow must hold the whole payout before the first
         // transfer, so a shortfall changes nothing (see `payout_shortfall`).
         Self::ensure_reserve_for_payout(&env, &m.token, player1_amount + player2_amount)?;
-        Self::attempt_payout(&env, &mut m, &mut record, &winner, MatchState::PendingResult);
+        Self::attempt_payout(&env, &mut m, &mut record, &winner, MatchState::PendingResult)?;
         Ok(())
     }
 
@@ -1344,7 +1352,7 @@ impl EscrowContract {
             OptionalWinner::None => return Err(Error::InvalidState),
         };
         Self::ensure_reserve_for_payout(&env, &m.token, outstanding(&record))?;
-        Self::attempt_payout(&env, &mut m, &mut record, &winner, MatchState::PayoutFailed);
+        Self::attempt_payout(&env, &mut m, &mut record, &winner, MatchState::PayoutFailed)?;
         Ok(m.state == MatchState::Completed)
     }
 
@@ -1587,7 +1595,7 @@ impl EscrowContract {
         record: &mut PayoutRecord,
         winner: &Winner,
         from: MatchState,
-    ) {
+    ) -> Result<(), Error> {
         let client = token::Client::new(env, &m.token);
         let now = env.ledger().timestamp();
         record.attempts += 1;
@@ -1626,7 +1634,7 @@ impl EscrowContract {
                 .extend_ttl(&key, MATCH_TTL_LEDGERS, MATCH_TTL_LEDGERS);
             if m.state != MatchState::PayoutFailed {
                 m.state = MatchState::PayoutFailed;
-                Self::store_match(env, m);
+                Self::store_match(env, m)?;
                 Self::publish_state_transition(env, m, Some(from), MatchState::PayoutFailed, 0, 0);
             }
             Self::bump_instance_ttl(env);
@@ -1640,13 +1648,13 @@ impl EscrowContract {
                     record.player2_paid,
                 ),
             );
-            return;
+            return Ok(());
         }
 
         // STATE TRANSITION: PendingResult | PayoutFailed → Completed
         m.state = MatchState::Completed;
         m.completed_ledger = Some(env.ledger().sequence());
-        Self::store_match(env, m);
+        Self::store_match(env, m)?;
         env.storage().persistent().remove(&DataKey::Payout(m.id));
         Self::bump_instance_ttl(env);
         Self::publish_state_transition(
@@ -1698,6 +1706,7 @@ impl EscrowContract {
                 (m.id, winner_amount, stats.wins),
             );
         }
+        Ok(())
     }
 
     fn outcome_stats(env: &Env) -> OutcomeStats {
@@ -1821,7 +1830,7 @@ impl EscrowContract {
             .set(&DataKey::DisputeEvidenceCount(match_id), &(count + 1));
 
         m.state = MatchState::Contested;
-        Self::store_match(&env, &m);
+        Self::store_match(&env, &m)?;
         Self::bump_instance_ttl(&env);
         env.events().publish(
             (Symbol::new(&env, "dispute_draw"), match_id),
@@ -1928,7 +1937,7 @@ impl EscrowContract {
         let previous_state = m.state.clone();
         m.state = MatchState::Cancelled;
         m.cancelled_ledger = Some(env.ledger().sequence());
-        Self::store_match(&env, &m);
+        Self::store_match(&env, &m)?;
         Self::bump_instance_ttl(&env);
 
         Self::publish_state_transition(

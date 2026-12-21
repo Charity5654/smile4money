@@ -1,6 +1,7 @@
 import express from 'express';
 
 import matchesRouter from './routes/matches';
+import oracleEvidenceRouter from './routes/oracle-evidence';
 import submissionsRouter from './routes/submissions';
 
 export const app = express();
@@ -11,6 +12,7 @@ app.use('/api/matches', matchesRouter);
 app.use('/api/matches', submissionsRouter);
 app.use('/api/submissions', submissionsRouter);
 app.use('/api/export/matches', matchesRouter);
+app.use('/api/oracle/evidence', oracleEvidenceRouter);
 
 app.get('/health', (_req, res) => {
   res.status(200).json({ status: 'ok' });

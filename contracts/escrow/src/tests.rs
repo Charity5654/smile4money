@@ -100,6 +100,36 @@ fn test_create_match() {
 }
 
 #[test]
+fn test_match_store_rejects_concurrent_write_lock() {
+    let (env, contract_id, _oracle, player1, player2, token, _admin, _safe_address) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let id = client.create_match(
+        &player1,
+        &player2,
+        &100,
+        &Some(token),
+        &String::from_str(&env, "locktest"),
+        &Platform::Lichess,
+    );
+    let match_record = client.get_match(&id);
+
+    assert!(EscrowContract::store_match(&env, &match_record).is_ok());
+    assert!(
+        !env.storage()
+            .persistent()
+            .has(&DataKey::MatchLock(id))
+    );
+
+    env.storage()
+        .persistent()
+        .set(&DataKey::MatchLock(id), &true);
+    assert_eq!(
+        EscrowContract::store_match(&env, &match_record),
+        Err(Error::MatchLocked)
+    );
+}
+
+#[test]
 fn test_get_match_not_found() {
     let (env, contract_id, ..) = setup();
     let client = EscrowContractClient::new(&env, &contract_id);
