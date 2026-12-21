@@ -86,6 +86,8 @@ def test_env_example_must_agree():
         expect(errs, "backend STELLAR_NETWORK=mainnet but frontend VITE_STELLAR_NETWORK=testnet")
         p.write_text("STELLAR_NETWORK=moonnet\n")
         expect(nc.check_env_example(data, p), "not defined in environments.toml")
+        p.write_text("NETWORK=testnet\nSTELLAR_NETWORK=mainnet\n")
+        expect(nc.check_env_example(data, p), "NETWORK=testnet conflicts with STELLAR_NETWORK=mainnet")
         data["testnet"]["contracts"]["escrow"] = CONTRACT
         p.write_text(f"STELLAR_NETWORK=testnet\nCONTRACT_ESCROW={OTHER_CONTRACT}\nCONTRACT_ORACLE=YOUR_CONTRACT_ORACLE_ID_HERE\n")
         expect(nc.check_env_example(data, p), "CONTRACT_ESCROW=")

@@ -132,7 +132,7 @@ async function createMatch(req: Request, res: Response): Promise<void> {
       res.status(400).json({ error: result.errors[0].message, errors: result.errors });
       return;
     }
-    const { player2, stakeAmount, token, gameId, platform } = result.value;
+    const { player2, stakeAmount, token, gameId, platform, handicapType, handicapValue, handicapSide, handicapDescription } = result.value;
 
     if (await Match.exists({ gameId })) {
       res.status(409).json({ error: 'A match with this gameId already exists' });
@@ -140,7 +140,7 @@ async function createMatch(req: Request, res: Response): Promise<void> {
     }
 
     const matchId = (await Match.countDocuments({})) + 1;
-    const created = await Match.create({
+    const matchData: Record<string, unknown> = {
       matchId,
       player1: address,
       player2,
@@ -149,8 +149,16 @@ async function createMatch(req: Request, res: Response): Promise<void> {
       gameId,
       platform,
       state: 'Pending',
-    });
+    };
 
+    if (handicapType) {
+      matchData.handicapType = handicapType;
+      if (handicapValue !== undefined) matchData.handicapValue = handicapValue;
+      if (handicapSide) matchData.handicapSide = handicapSide;
+      if (handicapDescription) matchData.handicapDescription = handicapDescription;
+    }
+
+    const created = await Match.create(matchData);
     res.status(201).json(serializeMatch(created));
   } catch (error) {
     failure(res, error);
@@ -235,6 +243,15 @@ matchesRouter.get('/export', exportMatches);
 matchesRouter.get('/export.:format', exportMatches);
 matchesRouter.get('/export/:format', exportMatches);
 matchesRouter.get('/history/export', exportMatches);
+
+// #2533: paginated match history (limit/offset, default 50). Registered ahead
+// of the unpaginated `listMatches` route below, which it supersedes.
+import { eloCheck, listMatchesPage, listPlayerMatchesPage } from './match-pagination';
+matchesRouter.get('/', listMatchesPage);
+matchesRouter.get('/player/:playerId', listPlayerMatchesPage);
+// #2530: Elo validation / optional gap filtering for a prospective pairing.
+matchesRouter.get('/elo-check', eloCheck);
+
 matchesRouter.get('/history/export.:format', exportMatches);
 matchesRouter.get('/history', exportMatches);
 matchesRouter.get('/history.:format', exportMatches);

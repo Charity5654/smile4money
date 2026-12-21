@@ -16,7 +16,7 @@ export interface Evidence {
   endedAt: string | null;
 }
 export interface NormalizedGameResult extends GameResult {
-  status: 'in_progress' | 'finished';
+  status: 'in_progress' | 'finished' | 'cancelled';
   endedAt: string | null;
   evidence: Evidence;
 }
