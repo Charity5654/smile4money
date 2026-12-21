@@ -52,7 +52,14 @@ function ownedByOther(
 export function resolveNetworkConfig(
   env: NodeJS.ProcessEnv = process.env,
 ): ResolvedNetwork {
-  const name = (env.STELLAR_NETWORK ?? "testnet").trim();
+  const configuredNetwork = setValue(env.NETWORK);
+  const stellarNetwork = setValue(env.STELLAR_NETWORK);
+  if (configuredNetwork && stellarNetwork && configuredNetwork !== stellarNetwork) {
+    throw new NetworkConfigError(
+      `NETWORK=${configuredNetwork} conflicts with STELLAR_NETWORK=${stellarNetwork}`,
+    );
+  }
+  const name = configuredNetwork ?? stellarNetwork ?? "testnet";
   let canonical;
   try {
     canonical = networkConfig(name);

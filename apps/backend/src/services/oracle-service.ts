@@ -329,11 +329,13 @@ async function verifyGameResultCore(
 
   const submissionTime = Date.now();
   const gameEndTime = apiResult.endedAt ? Date.parse(apiResult.endedAt) : NaN;
+  const isCancelled = apiResult.status === 'cancelled';
   if (
-    apiResult.result === null ||
-    apiResult.status !== 'finished' ||
-    !Number.isFinite(gameEndTime) ||
-    submissionTime < gameEndTime
+    !isCancelled &&
+    (apiResult.result === null ||
+      apiResult.status !== 'finished' ||
+      !Number.isFinite(gameEndTime) ||
+      submissionTime < gameEndTime)
   ) {
     const details =
       apiResult.result === null || apiResult.status !== 'finished'
@@ -365,7 +367,7 @@ async function verifyGameResultCore(
   // and timestamps predating match creation are rejected before reaching the
   // chain.
   const matchCreatedAt = match.createdAt ? Date.parse(match.createdAt) : NaN;
-  if (!Number.isFinite(matchCreatedAt)) {
+  if (!isCancelled && !Number.isFinite(matchCreatedAt)) {
     const details = `Match ${match.matchId} does not have a valid creation timestamp.`;
     await ledger?.append({
       matchId: match.matchId,
@@ -383,7 +385,7 @@ async function verifyGameResultCore(
       details,
     };
   }
-  if (gameEndTime <= matchCreatedAt) {
+  if (!isCancelled && gameEndTime <= matchCreatedAt) {
     const details = `Result timestamp ${new Date(gameEndTime).toISOString()} precedes match creation time ${new Date(matchCreatedAt).toISOString()}.`;
     await ledger?.append({
       matchId: match.matchId,
@@ -401,7 +403,7 @@ async function verifyGameResultCore(
       details,
     };
   }
-  if (gameEndTime > submissionTime) {
+  if (!isCancelled && gameEndTime > submissionTime) {
     const details = `Result timestamp ${new Date(gameEndTime).toISOString()} is in the future (current time ${new Date(submissionTime).toISOString()}).`;
     await ledger?.append({
       matchId: match.matchId,
@@ -566,8 +568,16 @@ async function verifyGameResultCore(
   const decisionId = await appendDecision(ledger, {
     matchId: match.matchId,
     gameId,
-    state: apiResult.result === null ? 'in_progress' : 'verified',
-    reason: apiResult.result === null ? 'Game is still in progress' : 'Result verified',
+    state: isCancelled
+      ? 'cancelled'
+      : apiResult.result === null
+        ? 'in_progress'
+        : 'verified',
+    reason: isCancelled
+      ? 'Chess platform reported the game was aborted'
+      : apiResult.result === null
+        ? 'Game is still in progress'
+        : 'Result verified',
     provider,
     evidence: apiResult.evidence,
     recordedAt: evidence.evaluatedAt,

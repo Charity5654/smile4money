@@ -174,6 +174,30 @@ describe('verifyGameResult', () => {
     }
   });
 
+  it('accepts an aborted game only after matching the registered player identities', async () => {
+    await seedMatch(store);
+    const ledger = new MemoryEvidenceStore();
+    mockFetchLichess.mockResolvedValue({
+      ...providerMetadata('lichess', null),
+      gameId: 'lichess-game-abc',
+      status: 'cancelled',
+      whitePlayer: 'alice',
+      blackPlayer: 'bob',
+      result: null,
+    });
+
+    const result = await verifyGameResult(
+      store,
+      { matchId: 0, gameId: 'lichess-game-abc', platform: 'lichess' },
+      ledger,
+    );
+
+    expect(result).toMatchObject({ ok: true, status: 'cancelled', result: null });
+    await expect(ledger.history('lichess-game-abc')).resolves.toMatchObject([
+      { state: 'cancelled', reason: 'Chess platform reported the game was aborted' },
+    ]);
+  });
+
   it('returns a unique durable decision ID for each verification', async () => {
     await seedMatch(store);
     const ledger = new MemoryEvidenceStore();

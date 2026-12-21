@@ -135,6 +135,11 @@ function shortAddress(address: string): string {
   return address.length > 12 ? `${address.slice(0, 4)}â€¦${address.slice(-4)}` : address;
 }
 
+function formatWinRate(stats: LeaderboardStats): string {
+  const played = stats.wins + stats.losses + stats.draws;
+  return played === 0 ? '0.0%' : `${((stats.wins / played) * 100).toFixed(1)}%`;
+}
+
 export function Leaderboard({
   contractId,
   rpcUrl = deployment.rpcUrl || DEFAULT_RPC_URL,
@@ -228,12 +233,13 @@ export function Leaderboard({
           <div className="history-table-wrap">
             <table className="history-table" data-testid="leaderboard-table">
               <caption className="sr-only">
-                Top players by wins, with losses, draws and total earnings
+                Top players by win rate, with wins, losses, draws and total earnings
               </caption>
               <thead>
                 <tr>
                   <th scope="col">#</th>
                   <th scope="col">Player</th>
+                  <th scope="col">Win rate</th>
                   <th scope="col">W</th>
                   <th scope="col">L</th>
                   <th scope="col">D</th>
@@ -249,6 +255,7 @@ export function Leaderboard({
                         {shortAddress(entry.player)}
                       </span>
                     </td>
+                    <td>{formatWinRate(entry.stats)}</td>
                     <td>{entry.stats.wins}</td>
                     <td>{entry.stats.losses}</td>
                     <td>{entry.stats.draws}</td>

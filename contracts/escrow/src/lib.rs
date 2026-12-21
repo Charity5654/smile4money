@@ -2186,6 +2186,78 @@ impl EscrowContract {
         Ok(())
     }
 
+    /// Cancel an aborted chess game and refund both players.
+    ///
+    /// Only the registered oracle may call this function. The game ID binds
+    /// the provider's abort decision to the correct active match. Repeated
+    /// calls after cancellation are harmless, which lets the oracle retry an
+    /// uncertain transaction outcome safely.
+    pub fn cancel_aborted_match(
+        env: Env,
+        match_id: u64,
+        game_id: String,
+        caller: Address,
+    ) -> Result<(), Error> {
+        Self::validate_match_id(&env, match_id)?;
+
+        let oracle: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Oracle)
+            .ok_or(Error::NotInitialized)?;
+        if caller != oracle {
+            return Err(Error::Unauthorized);
+        }
+        caller.require_auth();
+
+        let mut m: Match = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Match(match_id))
+            .ok_or(Error::MatchNotFound)?;
+        if m.game_id != game_id {
+            return Err(Error::GameIdMismatch);
+        }
+        if m.state == MatchState::Cancelled {
+            return Ok(());
+        }
+        if m.state != MatchState::Active {
+            return Err(Error::InvalidState);
+        }
+
+        let client = token::Client::new(&env, &m.token);
+        let refund = stake_i128(&m);
+        Self::ensure_reserve_for_payout(&env, &m.token, refund * 2)?;
+        client
+            .try_transfer(&env.current_contract_address(), &m.player1, &refund)
+            .map_err(|_| Error::TransferFailed)?
+            .map_err(|_| Error::TransferFailed)?;
+        client
+            .try_transfer(&env.current_contract_address(), &m.player2, &refund)
+            .map_err(|_| Error::TransferFailed)?
+            .map_err(|_| Error::TransferFailed)?;
+
+        let previous_state = m.state.clone();
+        m.state = MatchState::Cancelled;
+        m.cancelled_ledger = Some(env.ledger().sequence());
+        Self::store_match(&env, &m);
+        Self::bump_instance_ttl(&env);
+        Self::publish_state_transition(
+            &env,
+            &m,
+            Some(previous_state),
+            MatchState::Cancelled,
+            refund as u128,
+            refund as u128,
+        );
+        env.events().publish(
+            (Symbol::new(&env, "match"), symbol_short!("cancelled")),
+            (match_id, caller, refund, refund),
+        );
+
+        Ok(())
+    }
+
     /// First phase of the two-factor emergency drain.
     ///
     /// Requires [`Permission::DrainInitiate`] and a paused contract. Records a

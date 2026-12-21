@@ -66,6 +66,9 @@ export class ChessPlatformPoller implements GamePoller {
             reason: verified.error,
           };
         }
+        if (verified.status === 'cancelled') {
+          return { status: 'cancelled', decisionId: verified.decisionId };
+        }
         return verified.result === null
           ? { status: 'in_progress' }
           : {
@@ -91,6 +94,14 @@ export class ChessPlatformPoller implements GamePoller {
           status: 'failed',
           reason: `Unknown platform: ${job.platform}`,
         };
+      }
+
+      if (result.status === 'cancelled') {
+        logger.info(
+          { match_id: job.matchId, game_id: job.gameId, platform: job.platform },
+          'game_aborted_refund_required',
+        );
+        return { status: 'cancelled' };
       }
 
       // Check if game is still in progress

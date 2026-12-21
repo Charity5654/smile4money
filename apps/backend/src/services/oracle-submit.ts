@@ -482,6 +482,43 @@ export class SorobanSettlementClient implements SettlementClient {
     return scValToNative(simulation.result.retval) as ChainMatch;
   }
 
+  async cancelAbortedMatch(matchId: number, gameId: string): Promise<void> {
+    const match = await this.getMatch(matchId);
+    if (match.id !== BigInt(matchId) || match.game_id !== gameId) {
+      throw new Error("Aborted game does not match the escrow record");
+    }
+    if (match.state[0] === "Cancelled") return;
+    if (match.state[0] !== "Active") {
+      throw new Error(`Cannot refund aborted game from escrow state ${match.state[0]}`);
+    }
+
+    const transaction = await this.server.prepareTransaction(
+      await this.build(
+        this.contract.call(
+          "cancel_aborted_match",
+          nativeToScVal(BigInt(matchId), { type: "u64" }),
+          nativeToScVal(gameId, { type: "string" }),
+          new Address(this.signer.publicKey()).toScVal(),
+        ),
+      ),
+    );
+    transaction.sign(this.signer);
+    const response = await this.server.sendTransaction(transaction);
+    if (response.status === "ERROR") {
+      throw new Error("Soroban rejected the aborted-match refund transaction");
+    }
+
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      const status = await this.status(response.hash);
+      if (status === "SUCCESS") return;
+      if (status === "FAILED") {
+        throw new Error("Aborted-match refund failed on-chain");
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
+    }
+    throw new Error("Timed out waiting for the aborted-match refund transaction");
+  }
+
   async prepare(submission: OracleSubmission) {
     const winner = {
       Player1Wins: "Player1",

@@ -156,7 +156,7 @@ def _env_file(path: Path) -> dict[str, str]:
 def check_env_example(data: dict, path: Path) -> list[str]:
     errors: list[str] = []
     env = _env_file(path)
-    for net_key, rpc_key in (("STELLAR_NETWORK", "STELLAR_RPC_URL"), ("VITE_STELLAR_NETWORK", "VITE_STELLAR_RPC_URL")):
+    for net_key, rpc_key in (("STELLAR_NETWORK", "STELLAR_RPC_URL"), ("NETWORK", "STELLAR_RPC_URL"), ("VITE_STELLAR_NETWORK", "VITE_STELLAR_RPC_URL")):
         net = env.get(net_key)
         if net is None:
             continue
@@ -167,6 +167,8 @@ def check_env_example(data: dict, path: Path) -> list[str]:
             errors.append(f"{path.name}: {rpc_key}={env[rpc_key]} disagrees with [{net}].rpc_url {data[net]['rpc_url']}")
     if env.get("STELLAR_NETWORK") and env.get("VITE_STELLAR_NETWORK") and env["STELLAR_NETWORK"] != env["VITE_STELLAR_NETWORK"]:
         errors.append(f"{path.name}: backend STELLAR_NETWORK={env['STELLAR_NETWORK']} but frontend VITE_STELLAR_NETWORK={env['VITE_STELLAR_NETWORK']}")
+    if env.get("NETWORK") and env.get("STELLAR_NETWORK") and env["NETWORK"] != env["STELLAR_NETWORK"]:
+        errors.append(f"{path.name}: NETWORK={env['NETWORK']} conflicts with STELLAR_NETWORK={env['STELLAR_NETWORK']}")
     net = env.get("STELLAR_NETWORK")
     for key, contract in (("CONTRACT_ESCROW", "escrow"), ("CONTRACT_ORACLE", "oracle")):
         value = env.get(key)

@@ -130,22 +130,8 @@ pub struct Match {
 
 ## Errors
 
-| Code | Name | Description |
-|------|------|-------------|
-| 1 | `MatchNotFound` | No match exists for the given `match_id` |
-| 2 | `AlreadyFunded` | The calling player has already deposited for this match |
-| 3 | `NotFunded` | Result submitted before both players deposited |
-| 4 | `Unauthorized` | Caller is not authorized for this operation |
-| 5 | `InvalidState` | Operation not allowed in the match's current state |
-| 6 | `AlreadyExists` | A match with this ID already exists |
-| 7 | `AlreadyInitialized` | Contract has already been initialized |
-| 8 | `Overflow` | Internal match counter overflow |
-| 9 | `ContractPaused` | Contract is paused; operation blocked |
-| 10 | `InvalidAmount` | Stake amount must be greater than zero |
-| 11 | `InvalidGameId` | `game_id` exceeds the 64-byte maximum length |
-| 12 | `InvalidPlayers` | `player1` and `player2` are the same address |
-| 13 | `GameIdMismatch` | Oracle submitted a result with a `game_id` that doesn't match the stored match |
-| 14 | `DuplicateGameId` | A match with this `game_id` already exists |
+The complete, current list of error codes and their meanings is maintained in
+the [API reference](../../docs/api-reference.md#escrow-contract-errors).
 
 ---
 
@@ -516,7 +502,9 @@ client.submit_result(
 
 ### `cancel_match`
 
-Cancels a `Pending` match and refunds any deposits already made. Either player can cancel.
+Cancels a `Pending` match and refunds any deposits already made. Either player
+may cancel before both players deposit; both players must authorize a mutual
+cancellation after the match is `Active`.
 
 ```rust
 pub fn cancel_match(env: Env, match_id: u64, caller: Address) -> Result<(), Error>
@@ -536,7 +524,7 @@ pub fn cancel_match(env: Env, match_id: u64, caller: Address) -> Result<(), Erro
 | Error | Condition |
 |-------|-----------|
 | `MatchNotFound` | No match exists for `match_id` |
-| `InvalidState` | Match is not in `Pending` state (cannot cancel `Active` or `Completed` matches) |
+| `InvalidState` | Match is not in `Pending` or `Active` state |
 | `Unauthorized` | `caller` is neither `player1` nor `player2` |
 
 **Refund Logic**
@@ -554,6 +542,24 @@ Emits `("match", "cancelled")` with data `match_id`.
 client.deposit(&match_id, &player1);
 client.cancel_match(&match_id, &player1);
 // player1 is refunded their stake_amount
+```
+
+---
+
+### `cancel_aborted_match`
+
+Cancels an active match after the trusted oracle verifies that its chess game
+was aborted. The oracle address must authorize the call, and the supplied game
+ID must match the match record. Both stakes are refunded atomically. Repeated
+calls for an already-cancelled match are safe.
+
+```rust
+pub fn cancel_aborted_match(
+    env: Env,
+    match_id: u64,
+    game_id: String,
+    caller: Address,
+) -> Result<(), Error>
 ```
 
 ---

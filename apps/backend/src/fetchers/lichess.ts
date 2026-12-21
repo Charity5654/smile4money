@@ -160,10 +160,18 @@ export async function fetchLichessResult(gameId: string): Promise<NormalizedGame
         'Lichess payload has non-numeric lastMoveAt',
         evidence,
       );
+    const isCancelled = data.status === 'aborted';
     const isTerminal = TERMINAL_STATUSES.has(data.status);
     const active = data.status === 'started' || data.status === 'created';
     let result: MatchResult | null = null;
-    if (isTerminal) {
+    if (isCancelled) {
+      if (data.winner !== undefined) {
+        throw new AmbiguousEvidenceError(
+          'Aborted game unexpectedly has a winner',
+          evidence,
+        );
+      }
+    } else if (isTerminal) {
       if (data.winner === 'white') result = 'Player1Wins';
       else if (data.winner === 'black') result = 'Player2Wins';
       else if (
@@ -201,7 +209,7 @@ export async function fetchLichessResult(gameId: string): Promise<NormalizedGame
         'Lichess payload missing player information',
         evidence,
       );
-    return normalizeResult(
+    const normalized = normalizeResult(
       data.id,
       data.players?.white?.user?.name,
       data.players?.black?.user?.name,
@@ -210,6 +218,7 @@ export async function fetchLichessResult(gameId: string): Promise<NormalizedGame
       'milliseconds',
       evidence,
     );
+    return isCancelled ? { ...normalized, status: 'cancelled' } : normalized;
   }
 
   // Unreachable: the loop above always returns or throws.

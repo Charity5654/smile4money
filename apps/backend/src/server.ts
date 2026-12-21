@@ -12,7 +12,11 @@ import {
 import { PollingJobStore, PollingWorker, parsePollingIntervalMs } from './services/polling.js';
 import ChessPlatformPoller from './services/game-poller.js';
 import { getCurrentLedger } from './services/stellar.js';
-import { retryDlqSubmission, type OracleSubmission } from './services/oracle-submit.js';
+import {
+  retryDlqSubmission,
+  SorobanSettlementClient,
+  type OracleSubmission,
+} from './services/oracle-submit.js';
 import { initializeValidateGameCache } from './services/validate-game-service.js';
 import { createShutdownHandler } from './shutdown.js';
 import { resolveNetworkConfig } from './config/network.js';
@@ -111,6 +115,7 @@ async function main() {
     logger.info('Match store initialized');
     const stopWebhookRetryWorker = startWebhookRetryWorker(matchStore);
     let stopMatchStateSync: (() => Promise<void>) | undefined;
+    let settlementClient: SorobanSettlementClient | undefined;
     const chainConfigPresent = [
       process.env.STELLAR_RPC_URL,
       process.env.STELLAR_NETWORK_PASSPHRASE,
@@ -118,13 +123,14 @@ async function main() {
       process.env.CONTRACT_ESCROW,
     ].every((value) => !!value && !value.startsWith('YOUR_'));
     if (chainConfigPresent) {
+      settlementClient = SorobanSettlementClient.fromEnvironment();
       const stateSyncIntervalMs = Number(process.env.MATCH_STATE_SYNC_INTERVAL_MS ?? 15_000);
       if (!Number.isSafeInteger(stateSyncIntervalMs) || stateSyncIntervalMs < 1_000 || stateSyncIntervalMs > 300_000) {
         throw new Error('MATCH_STATE_SYNC_INTERVAL_MS must be an integer between 1000 and 300000');
       }
       stopMatchStateSync = startMatchStateSync(
         matchStore,
-        SorobanSettlementClient.fromEnvironment(),
+        settlementClient,
         stateSyncIntervalMs,
       );
     } else {
@@ -198,6 +204,12 @@ async function main() {
             );
           }
         }
+      },
+      onGameCancelled: async (job) => {
+        if (!settlementClient) {
+          throw new Error('Aborted-game refunds require configured Soroban settlement credentials');
+        }
+        await settlementClient.cancelAbortedMatch(job.matchId, job.gameId);
       },
       onMaxAttemptsExceeded: async (job, reason) => {
         logger.error(
