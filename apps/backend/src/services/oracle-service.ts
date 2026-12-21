@@ -170,6 +170,29 @@ async function verifyGameResultCore(
     };
   }
 
+  // #2543 — incremental match verification: if this match was already
+  // verified on a previous attempt, skip the redundant platform API call and
+  // return the recorded outcome instead.
+  const alreadyVerified = await store.getVerifiedMatch?.(gameId);
+  if (alreadyVerified) {
+    logger.info(
+      { game_id: gameId, match_id: match.matchId },
+      'oracle_skipping_already_verified_match',
+    );
+    return {
+      ok: true,
+      verified: true,
+      matchId: match.matchId,
+      gameId: alreadyVerified.gameId,
+      result: alreadyVerified.result,
+      provider: alreadyVerified.provider,
+      whitePlayer: alreadyVerified.whitePlayer,
+      blackPlayer: alreadyVerified.blackPlayer,
+      status: alreadyVerified.status,
+      message: 'Game result already verified (skipped redundant verification).',
+    };
+  }
+
   // Ensure player identities were captured at match creation
   if (!match.player1Username || !match.player2Username) {
     return {
@@ -530,6 +553,15 @@ async function verifyGameResultCore(
       };
     }
     await store.saveSettlementEvidence({ ...evidence, decision: 'verified' });
+    // #2543 — record the verified match so retries skip re-verification.
+    await store.markMatchVerified?.(gameId, {
+      gameId: apiResult.gameId,
+      result: apiResult.result,
+      provider,
+      whitePlayer: apiResult.whitePlayer,
+      blackPlayer: apiResult.blackPlayer,
+      status: apiResult.status,
+    });
   }
   const decisionId = await appendDecision(ledger, {
     matchId: match.matchId,
