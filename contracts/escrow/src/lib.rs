@@ -61,7 +61,11 @@
 
 mod constants;
 mod errors;
+mod token_stake_floor;
 mod types;
+
+#[cfg(test)]
+mod tests_dispute_deposit_stake;
 
 pub use constants::*;
 
@@ -81,6 +85,19 @@ use types::{
     StakeLimits, Winner,
 };
 
+/// A scheduled maintenance window (#2544): the contract is paused at
+/// `pause_at` and unpaused again at `unpause_at` (both ledger timestamps).
+#[soroban_sdk::contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MaintenanceWindow {
+    /// Ledger timestamp at which the contract should be paused.
+    pub pause_at: u64,
+    /// Ledger timestamp at which the contract should be unpaused.
+    pub unpause_at: u64,
+    /// Human-readable reason, 1-256 bytes.
+    pub reason: String,
+}
+
 fn is_zero_address(env: &Env, addr: &Address) -> bool {
     // The all-zeros ed25519 account key as a strkey. Built from the string
     // because the XDR `ScAddress` conversion is host-only and doesn't exist in
@@ -91,6 +108,9 @@ fn is_zero_address(env: &Env, addr: &Address) -> bool {
     );
     addr == &zero_address
 }
+
+// #2532: add_token / remove_token / is_token_allowlisted.
+mod token_allowlist;
 
 /// The trustless chess-match escrow contract.
 ///
@@ -153,125 +173,6 @@ impl EscrowContract {
             (caller, min, max),
         );
         Ok(())
-    }
-
-    /// Return whether `wallet` is a pre-approved custodial wallet (#2556).
-    pub fn is_custodial_wallet(env: Env, wallet: Address) -> bool {
-        env.storage()
-            .persistent()
-            .get(&DataKey::CustodialWallet(wallet))
-            .unwrap_or(false)
-    }
-
-    /// Approve a custodial wallet address (#2556). Requires
-    /// [`Permission::TokenManagement`]. Approved custodial wallets may
-    /// participate in matches through a delegated signer registered with
-    /// [`set_custodial_delegate`](EscrowContract::set_custodial_delegate).
-    pub fn add_custodial_wallet(
-        env: Env,
-        caller: Address,
-        wallet: Address,
-    ) -> Result<(), Error> {
-        Self::require_permission(&env, &caller, Permission::TokenManagement)?;
-        caller.require_auth();
-        Self::audit(&env, symbol_short!("cust_add"), &caller, vec![&env, wallet.clone().into_val(&env)]);
-        if is_zero_address(&env, &wallet) {
-            return Err(Error::InvalidAddress);
-        }
-        let key = DataKey::CustodialWallet(wallet.clone());
-        env.storage().persistent().set(&key, &true);
-        env.storage()
-            .persistent()
-            .extend_ttl(&key, MATCH_TTL_LEDGERS, MATCH_TTL_LEDGERS);
-        Self::bump_instance_ttl(&env);
-        env.events().publish(
-            (Symbol::new(&env, "admin"), symbol_short!("cust_add")),
-            (caller, wallet),
-        );
-        Ok(())
-    }
-
-    /// Revoke a previously approved custodial wallet (#2556). Requires
-    /// [`Permission::TokenManagement`]. Existing matches are unaffected.
-    pub fn remove_custodial_wallet(
-        env: Env,
-        caller: Address,
-        wallet: Address,
-    ) -> Result<(), Error> {
-        Self::require_permission(&env, &caller, Permission::TokenManagement)?;
-        caller.require_auth();
-        Self::audit(&env, symbol_short!("cust_rem"), &caller, vec![&env, wallet.clone().into_val(&env)]);
-        env.storage()
-            .persistent()
-            .remove(&DataKey::CustodialWallet(wallet.clone()));
-        Self::bump_instance_ttl(&env);
-        env.events().publish(
-            (Symbol::new(&env, "admin"), symbol_short!("cust_rem")),
-            (caller, wallet),
-        );
-        Ok(())
-    }
-
-    /// Register the delegated signer for an approved custodial wallet (#2556).
-    /// The wallet itself must authorize the registration.
-    pub fn set_custodial_delegate(
-        env: Env,
-        wallet: Address,
-        delegate: Address,
-    ) -> Result<(), Error> {
-        wallet.require_auth();
-        if !Self::is_custodial_wallet(env.clone(), wallet.clone()) {
-            return Err(Error::Unauthorized);
-        }
-        if is_zero_address(&env, &delegate) {
-            return Err(Error::InvalidAddress);
-        }
-        let key = DataKey::CustodialDelegate(wallet.clone());
-        env.storage().persistent().set(&key, &delegate);
-        env.storage()
-            .persistent()
-            .extend_ttl(&key, MATCH_TTL_LEDGERS, MATCH_TTL_LEDGERS);
-        Self::bump_instance_ttl(&env);
-        env.events().publish(
-            (Symbol::new(&env, "custodial"), symbol_short!("delegate")),
-            (wallet, delegate),
-        );
-        Ok(())
-    }
-
-    /// Return the delegated signer of a custodial wallet, if registered (#2556).
-    pub fn get_custodial_delegate(env: Env, wallet: Address) -> Option<Address> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::CustodialDelegate(wallet))
-    }
-
-    /// Whether `actor` is the registered delegate of the approved custodial
-    /// wallet `wallet` (#2556).
-    fn is_custodial_delegate(env: &Env, wallet: &Address, actor: &Address) -> bool {
-        if !Self::is_custodial_wallet(env.clone(), wallet.clone()) {
-            return false;
-        }
-        let delegate: Option<Address> = env
-            .storage()
-            .persistent()
-            .get(&DataKey::CustodialDelegate(wallet.clone()));
-        delegate.as_ref() == Some(actor)
-    }
-
-    /// Authorize `actor` on behalf of `wallet`: either `actor` is the wallet
-    /// itself, or `wallet` is an approved custodial wallet whose registered
-    /// delegate is `actor` (#2556).
-    fn require_wallet_auth(env: &Env, wallet: &Address, actor: &Address) -> Result<(), Error> {
-        if wallet == actor {
-            actor.require_auth();
-            return Ok(());
-        }
-        if Self::is_custodial_delegate(env, wallet, actor) {
-            actor.require_auth();
-            return Ok(());
-        }
-        Err(Error::Unauthorized)
     }
 
     /// Return the role assigned to `account`, or `None` if it holds no role.
@@ -430,6 +331,116 @@ impl EscrowContract {
             .instance()
             .get(&DataKey::Paused)
             .unwrap_or(false)
+    }
+
+    /// The currently scheduled maintenance window, if any (#2544).
+    pub fn get_maintenance_window(env: Env) -> Option<MaintenanceWindow> {
+        env.storage().instance().get(&DataKey::MaintenanceWindow)
+    }
+
+    /// Schedule a maintenance window (#2544). Requires [`Permission::Pause`].
+    ///
+    /// The contract is paused automatically once the ledger timestamp reaches
+    /// `pause_at` and unpaused again at `unpause_at`. Both timestamps must be
+    /// in the future and `pause_at < unpause_at`. Scheduling replaces any
+    /// previously scheduled window.
+    ///
+    /// Emits `("admin", "maint_sch")` with `(caller, pause_at, unpause_at)`.
+    pub fn schedule_maintenance(
+        env: Env,
+        caller: Address,
+        pause_at: u64,
+        unpause_at: u64,
+        reason: String,
+    ) -> Result<(), Error> {
+        Self::require_permission(&env, &caller, Permission::Pause)?;
+        caller.require_auth();
+        Self::check_pause_reason(&reason)?;
+        let now = env.ledger().timestamp();
+        if pause_at <= now || unpause_at <= pause_at {
+            return Err(Error::InvalidAmount);
+        }
+        Self::audit(
+            &env,
+            symbol_short!("maint_sch"),
+            &caller,
+            vec![
+                &env,
+                pause_at.into_val(&env),
+                unpause_at.into_val(&env),
+                reason.clone().into_val(&env),
+            ],
+        );
+        let window = MaintenanceWindow {
+            pause_at,
+            unpause_at,
+            reason,
+        };
+        env.storage()
+            .instance()
+            .set(&DataKey::MaintenanceWindow, &window);
+        Self::bump_instance_ttl(&env);
+        env.events().publish(
+            (Symbol::new(&env, "admin"), symbol_short!("maint_sch")),
+            (caller, pause_at, unpause_at),
+        );
+        Ok(())
+    }
+
+    /// Cancel a scheduled maintenance window (#2544). Requires
+    /// [`Permission::Pause`]. Does not affect a pause that is already active.
+    ///
+    /// Emits `("admin", "maint_can")` with `(caller,)`.
+    pub fn cancel_maintenance(env: Env, caller: Address) -> Result<(), Error> {
+        Self::require_permission(&env, &caller, Permission::Pause)?;
+        caller.require_auth();
+        Self::audit(&env, symbol_short!("maint_can"), &caller, Vec::new(&env));
+        env.storage().instance().remove(&DataKey::MaintenanceWindow);
+        Self::bump_instance_ttl(&env);
+        env.events().publish(
+            (Symbol::new(&env, "admin"), symbol_short!("maint_can")),
+            (caller,),
+        );
+        Ok(())
+    }
+
+    /// Apply any scheduled maintenance window whose time has come (#2544).
+    ///
+    /// Called at the start of entry points that create or fund matches. When
+    /// the window's `pause_at` is reached the contract is paused and an
+    /// `("admin", "maint_act")` notification is emitted; when `unpause_at` is
+    /// reached it is unpaused and `("admin", "maint_end")` is emitted. The
+    /// window is cleared once it has fully elapsed.
+    fn apply_scheduled_maintenance(env: &Env) {
+        let window: MaintenanceWindow = match env
+            .storage()
+            .instance()
+            .get(&DataKey::MaintenanceWindow)
+        {
+            Some(w) => w,
+            None => return,
+        };
+        let now = env.ledger().timestamp();
+        if now >= window.unpause_at {
+            env.storage().instance().remove(&DataKey::MaintenanceWindow);
+            if Self::is_paused(env) {
+                env.storage().instance().set(&DataKey::Paused, &false);
+                env.events().publish(
+                    (Symbol::new(env, "admin"), symbol_short!("maint_end")),
+                    (window.unpause_at, now),
+                );
+            }
+            Self::bump_instance_ttl(env);
+            return;
+        }
+        if now >= window.pause_at && !Self::is_paused(env) {
+            env.storage().instance().set(&DataKey::Paused, &true);
+            Self::bump_instance_ttl(env);
+            env.events().publish(
+                (Symbol::new(env, "admin"), symbol_short!("maint_act")),
+                (window.pause_at, window.unpause_at, window.reason),
+            );
+        }
     }
 
     /// Return the configured dispute window duration in ledgers.
@@ -627,17 +638,9 @@ impl EscrowContract {
             return Err(Error::InvalidState);
         }
 
-        if m.adjourned {
-            return Err(Error::InvalidState);
-        }
-
         if let Some(ref caller) = caller {
             caller.require_auth();
-            if caller != &m.player1
-                && caller != &m.player2
-                && !Self::is_custodial_delegate(env, &m.player1, caller)
-                && !Self::is_custodial_delegate(env, &m.player2, caller)
-            {
+            if caller != &m.player1 && caller != &m.player2 {
                 return Err(Error::Unauthorized);
             }
         }
@@ -910,9 +913,9 @@ impl EscrowContract {
         game_id: String,
         platform: Platform,
     ) -> Result<u64, Error> {
-        // #2556: a custodial wallet may be created by its delegated signer.
-        Self::require_wallet_auth(&env, &player1, &player1)?;
+        player1.require_auth();
 
+        Self::apply_scheduled_maintenance(&env);
         if Self::is_paused(&env) {
             return Err(Error::ContractPaused);
         }
@@ -986,6 +989,12 @@ impl EscrowContract {
             return Err(Error::TokenNotAllowlisted);
         }
 
+        // #2519: the global minimum is in raw units and defaults to one unit,
+        // so each token can also carry its own floor (e.g. 1 XLM, 0.01 USDC).
+        if stake_amount < Self::token_stake_floor(&env, &token) {
+            return Err(Error::StakeTooLow);
+        }
+
         // #2072: record the token's precision; the stake is in its units.
         let token_decimals = Self::read_decimals(&env, &token)?;
 
@@ -1026,10 +1035,6 @@ impl EscrowContract {
             player2_deposited_at: None,
             first_depositor: None,
             token_decimals,
-            adjourned: false,
-            adjourned_ledger: None,
-            resumed_ledger: None,
-            adjournment_count: 0,
         };
 
         Self::store_match(&env, &m);
@@ -1054,10 +1059,10 @@ impl EscrowContract {
     }
 
     /// Player deposits their stake into escrow.
-    ///
-    /// For an approved custodial wallet (#2556), the wallet's registered
-    /// delegate may call this on its behalf.
     pub fn deposit(env: Env, match_id: u64, player: Address) -> Result<(), Error> {
+        player.require_auth();
+
+        Self::apply_scheduled_maintenance(&env);
         if Self::is_paused(&env) {
             return Err(Error::ContractPaused);
         }
@@ -1077,26 +1082,6 @@ impl EscrowContract {
         let is_p1 = player == m.player1;
         let is_p2 = player == m.player2;
 
-        if !is_p1 && !is_p2 {
-            // #2556: a custodial wallet's delegate may deposit on its behalf.
-            if Self::is_custodial_delegate(&env, &m.player1, &player) {
-                player.require_auth();
-                return Self::deposit_for(&env, m, m.player1.clone());
-            }
-            if Self::is_custodial_delegate(&env, &m.player2, &player) {
-                player.require_auth();
-                return Self::deposit_for(&env, m, m.player2.clone());
-            }
-            return Err(Error::Unauthorized);
-        }
-        player.require_auth();
-        Self::deposit_for(&env, m, player)
-    }
-
-    fn deposit_for(env: &Env, mut m: Match, player: Address) -> Result<(), Error> {
-        let match_id = m.id;
-        let is_p1 = player == m.player1;
-        let is_p2 = player == m.player2;
         if !is_p1 && !is_p2 {
             return Err(Error::Unauthorized);
         }
@@ -1121,7 +1106,7 @@ impl EscrowContract {
             return Err(Error::InvalidState);
         }
 
-        let client = token::Client::new(env, &m.token);
+        let client = token::Client::new(&env, &m.token);
         let allowance = client.allowance(&player, &env.current_contract_address());
         if allowance < stake_i128(&m) {
             return Err(Error::InsufficientAllowance);
@@ -1146,7 +1131,7 @@ impl EscrowContract {
         }
         // Audit log: order (1 or 2), ledger time and sequence of this deposit.
         env.events().publish(
-            (Symbol::new(env, "match"), symbol_short!("dep_order")),
+            (Symbol::new(&env, "match"), symbol_short!("dep_order")),
             (
                 match_id,
                 player.clone(),
@@ -1168,7 +1153,7 @@ impl EscrowContract {
                 symbol_short!("player2")
             };
             env.events().publish(
-                (Symbol::new(env, "match"), symbol_short!("half_fun")),
+                (Symbol::new(&env, "match"), symbol_short!("half_fun")),
                 (match_id, player_label, m.stake_amount),
             );
         }
@@ -1179,7 +1164,7 @@ impl EscrowContract {
             m.state = MatchState::Active;
             m.activated_ledger = Some(env.ledger().sequence());
             Self::publish_state_transition(
-                env,
+                &env,
                 &m,
                 Some(MatchState::Pending),
                 MatchState::Active,
@@ -1187,12 +1172,12 @@ impl EscrowContract {
                 0,
             );
             env.events().publish(
-                (Symbol::new(env, "match"), symbol_short!("activated")),
+                (Symbol::new(&env, "match"), symbol_short!("activated")),
                 match_id,
             );
         } else {
             env.events().publish(
-                (Symbol::new(env, "match"), symbol_short!("half_fun")),
+                (Symbol::new(&env, "match"), symbol_short!("half_fun")),
                 (
                     match_id,
                     player.clone(),
@@ -1203,95 +1188,14 @@ impl EscrowContract {
         }
 
         env.events().publish(
-            (Symbol::new(env, "match"), symbol_short!("deposit")),
+            (Symbol::new(&env, "match"), symbol_short!("deposit")),
             (match_id, player, m.stake_amount, player_label),
         );
 
-        Self::store_match(env, &m);
-        Self::bump_instance_ttl(env);
-
-        Ok(())
-    }
-
-    /// Adjourn an active match (#2554). Either player may call this while the
-    /// match is `Active`; the match stays `Active` but is flagged as adjourned
-    /// and the timeout clock is paused until [`resume_match`](EscrowContract::resume_match).
-    pub fn adjourn_match(env: Env, match_id: u64, caller: Address) -> Result<(), Error> {
-        Self::validate_match_id(&env, match_id)?;
-        let mut m: Match = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Match(match_id))
-            .ok_or(Error::MatchNotFound)?;
-        if caller != m.player1
-            && caller != m.player2
-            && !Self::is_custodial_delegate(&env, &m.player1, &caller)
-            && !Self::is_custodial_delegate(&env, &m.player2, &caller)
-        {
-            return Err(Error::Unauthorized);
-        }
-        caller.require_auth();
-        if m.state != MatchState::Active {
-            return Err(Error::InvalidState);
-        }
-        if m.adjourned {
-            return Err(Error::InvalidState);
-        }
-        let now = env.ledger().sequence();
-        m.adjourned = true;
-        m.adjourned_ledger = Some(now);
-        m.adjournment_count += 1;
         Self::store_match(&env, &m);
         Self::bump_instance_ttl(&env);
-        env.events().publish(
-            (Symbol::new(&env, "match"), symbol_short!("adjourn")),
-            (match_id, caller, now, m.adjournment_count),
-        );
-        Ok(())
-    }
 
-    /// Resume an adjourned match (#2554). Either player may call this; the
-    /// timeout clock restarts from the resumption ledger.
-    pub fn resume_match(env: Env, match_id: u64, caller: Address) -> Result<(), Error> {
-        Self::validate_match_id(&env, match_id)?;
-        let mut m: Match = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Match(match_id))
-            .ok_or(Error::MatchNotFound)?;
-        if caller != m.player1
-            && caller != m.player2
-            && !Self::is_custodial_delegate(&env, &m.player1, &caller)
-            && !Self::is_custodial_delegate(&env, &m.player2, &caller)
-        {
-            return Err(Error::Unauthorized);
-        }
-        caller.require_auth();
-        if m.state != MatchState::Active || !m.adjourned {
-            return Err(Error::InvalidState);
-        }
-        let now = env.ledger().sequence();
-        m.adjourned = false;
-        m.resumed_ledger = Some(now);
-        m.activated_ledger = Some(now);
-        Self::store_match(&env, &m);
-        Self::bump_instance_ttl(&env);
-        env.events().publish(
-            (Symbol::new(&env, "match"), symbol_short!("resumed")),
-            (match_id, caller, now),
-        );
         Ok(())
-    }
-
-    /// Whether a match is currently adjourned (#2554).
-    pub fn is_adjourned(env: Env, match_id: u64) -> Result<bool, Error> {
-        Self::validate_match_id(&env, match_id)?;
-        let m: Match = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Match(match_id))
-            .ok_or(Error::MatchNotFound)?;
-        Ok(m.adjourned)
     }
 
     /// Oracle submits the verified match result. Transitions match to `PendingResult`
@@ -1321,6 +1225,7 @@ impl EscrowContract {
         }
         caller.require_auth();
 
+        Self::apply_scheduled_maintenance(&env);
         Self::validate_match_id(&env, match_id)?;
 
         let mut m: Match = env
@@ -1334,10 +1239,6 @@ impl EscrowContract {
         }
 
         if m.state != MatchState::Active {
-            return Err(Error::InvalidState);
-        }
-
-        if m.adjourned {
             return Err(Error::InvalidState);
         }
 
@@ -1494,11 +1395,7 @@ impl EscrowContract {
             .get(&DataKey::Admin)
             .ok_or(Error::Unauthorized)?;
 
-        let is_player = caller == m.player1
-            || caller == m.player2
-            || Self::is_custodial_delegate(&env, &m.player1, &caller)
-            || Self::is_custodial_delegate(&env, &m.player2, &caller);
-        if !is_player && caller != oracle && caller != admin {
+        if caller != m.player1 && caller != m.player2 && caller != oracle && caller != admin {
             return Err(Error::Unauthorized);
         }
         caller.require_auth();
@@ -1551,7 +1448,104 @@ impl EscrowContract {
         // #2063: the escrow must hold the whole payout before the first
         // transfer, so a shortfall changes nothing (see `payout_shortfall`).
         Self::ensure_reserve_for_payout(&env, &m.token, player1_amount + player2_amount)?;
+        // #2545: a draw pays both players; it must be all-or-nothing so a
+        // failure for one player never leaves the other paid and the escrow
+        // inconsistent.
+        if winner == Winner::Draw {
+            Self::atomic_draw_payout(&env, &mut m, &mut record, &winner)?;
+            return Ok(());
+        }
         Self::attempt_payout(&env, &mut m, &mut record, &winner, MatchState::PendingResult);
+        Ok(())
+    }
+
+    /// Atomic payout for a draw (#2545).
+    ///
+    /// Both players are paid in a single all-or-nothing step: every recipient
+    /// and the escrow balance are validated before any transfer, and if the
+    /// second transfer fails the first is reversed so the escrow is left
+    /// exactly as it was. On failure the match stays in `PendingResult` (no
+    /// partial state is persisted) and [`Error::TransferFailed`] is returned.
+    fn atomic_draw_payout(
+        env: &Env,
+        m: &mut Match,
+        record: &mut PayoutRecord,
+        winner: &Winner,
+    ) -> Result<(), Error> {
+        let client = token::Client::new(env, &m.token);
+        let escrow = env.current_contract_address();
+
+        // Pre-flight: both recipients must be valid and the escrow must hold
+        // the full payout plus the reserve buffer before anything moves.
+        if is_zero_address(env, &m.player1) || is_zero_address(env, &m.player2) {
+            return Err(Error::InvalidAddress);
+        }
+        let total = record.player1_amount + record.player2_amount;
+        Self::ensure_reserve_for_payout(env, &m.token, total)?;
+
+        let now = env.ledger().timestamp();
+        record.attempts += 1;
+        record.last_attempt_at = now;
+
+        // Pay player 1 first; if that fails nothing has moved.
+        if !record.player1_paid {
+            record.player1_paid = Self::pay_one(
+                env,
+                &client,
+                m.id,
+                &m.player1,
+                record.player1_amount,
+                record.player1_fee,
+            );
+            if !record.player1_paid {
+                record.first_failed_at = if record.first_failed_at == 0 { now } else { record.first_failed_at };
+                return Err(Error::TransferFailed);
+            }
+        }
+        // Pay player 2; on failure reverse player 1's transfer so the escrow
+        // is restored to its pre-payout balance.
+        if !record.player2_paid {
+            record.player2_paid = Self::pay_one(
+                env,
+                &client,
+                m.id,
+                &m.player2,
+                record.player2_amount,
+                record.player2_fee,
+            );
+            if !record.player2_paid {
+                let net1 = record.player1_amount - record.player1_fee.clamp(0, record.player1_amount);
+                if net1 > 0 {
+                    let _ = client.try_transfer(&m.player1, &escrow, &net1);
+                }
+                record.player1_paid = false;
+                record.first_failed_at = if record.first_failed_at == 0 { now } else { record.first_failed_at };
+                return Err(Error::TransferFailed);
+            }
+        }
+
+        // Both paid: complete the match.
+        m.state = MatchState::Completed;
+        m.completed_ledger = Some(env.ledger().sequence());
+        Self::store_match(env, m);
+        env.storage().persistent().remove(&DataKey::Payout(m.id));
+        Self::bump_instance_ttl(env);
+        Self::publish_state_transition(
+            env,
+            m,
+            Some(MatchState::PendingResult),
+            MatchState::Completed,
+            record.player1_amount as u128,
+            record.player2_amount as u128,
+        );
+        let mut stats = Self::outcome_stats(env);
+        stats.draws += 1;
+        env.storage().instance().set(&DataKey::OutcomeStats, &stats);
+        env.events().publish(
+            (Symbol::new(env, "match"), symbol_short!("draw")),
+            (m.id, record.player1_amount, record.player2_amount, stats.draws),
+        );
+        let _ = winner;
         Ok(())
     }
 
@@ -1586,6 +1580,22 @@ impl EscrowContract {
             OptionalWinner::None => return Err(Error::InvalidState),
         };
         Self::ensure_reserve_for_payout(&env, &m.token, outstanding(&record))?;
+        if winner == Winner::Draw {
+            // #2545: retry a draw atomically; on failure the match stays
+            // `PayoutFailed` and the record is kept for another retry.
+            match Self::atomic_draw_payout(&env, &mut m, &mut record, &winner) {
+                Ok(()) => return Ok(true),
+                Err(_) => {
+                    let key = DataKey::Payout(m.id);
+                    env.storage().persistent().set(&key, &record);
+                    env.storage()
+                        .persistent()
+                        .extend_ttl(&key, MATCH_TTL_LEDGERS, MATCH_TTL_LEDGERS);
+                    Self::bump_instance_ttl(&env);
+                    return Ok(false);
+                }
+            }
+        }
         Self::attempt_payout(&env, &mut m, &mut record, &winner, MatchState::PayoutFailed);
         Ok(m.state == MatchState::Completed)
     }
@@ -2030,11 +2040,7 @@ impl EscrowContract {
             .persistent()
             .get(&DataKey::Match(match_id))
             .ok_or(Error::MatchNotFound)?;
-        if caller != m.player1
-            && caller != m.player2
-            && !Self::is_custodial_delegate(&env, &m.player1, &caller)
-            && !Self::is_custodial_delegate(&env, &m.player2, &caller)
-        {
+        if caller != m.player1 && caller != m.player2 {
             return Err(Error::Unauthorized);
         }
         caller.require_auth();
@@ -2129,8 +2135,8 @@ impl EscrowContract {
             return Err(Error::InvalidState);
         }
 
-        let is_p1 = caller == m.player1 || Self::is_custodial_delegate(&env, &m.player1, &caller);
-        let is_p2 = caller == m.player2 || Self::is_custodial_delegate(&env, &m.player2, &caller);
+        let is_p1 = caller == m.player1;
+        let is_p2 = caller == m.player2;
 
         if !is_p1 && !is_p2 {
             return Err(Error::Unauthorized);
@@ -2140,12 +2146,12 @@ impl EscrowContract {
             // Active state: both players must mutually agree to cancel.
             // Require authorization from both parties since both have already
             // committed funds and neither should be able to unilaterally cancel.
-            Self::require_wallet_auth(&env, &m.player1, &caller)?;
-            Self::require_wallet_auth(&env, &m.player2, &caller)?;
+            m.player1.require_auth();
+            m.player2.require_auth();
         } else if m.player1_deposited && m.player2_deposited {
             // Pending state but both deposited (rare): same mutual-auth requirement.
-            Self::require_wallet_auth(&env, &m.player1, &caller)?;
-            Self::require_wallet_auth(&env, &m.player2, &caller)?;
+            m.player1.require_auth();
+            m.player2.require_auth();
         } else {
             caller.require_auth();
         }
@@ -2188,6 +2194,78 @@ impl EscrowContract {
         env.events().publish(
             (Symbol::new(&env, "match"), symbol_short!("cancelled")),
             (match_id, caller, player1_refund, player2_refund),
+        );
+
+        Ok(())
+    }
+
+    /// Cancel an aborted chess game and refund both players.
+    ///
+    /// Only the registered oracle may call this function. The game ID binds
+    /// the provider's abort decision to the correct active match. Repeated
+    /// calls after cancellation are harmless, which lets the oracle retry an
+    /// uncertain transaction outcome safely.
+    pub fn cancel_aborted_match(
+        env: Env,
+        match_id: u64,
+        game_id: String,
+        caller: Address,
+    ) -> Result<(), Error> {
+        Self::validate_match_id(&env, match_id)?;
+
+        let oracle: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Oracle)
+            .ok_or(Error::NotInitialized)?;
+        if caller != oracle {
+            return Err(Error::Unauthorized);
+        }
+        caller.require_auth();
+
+        let mut m: Match = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Match(match_id))
+            .ok_or(Error::MatchNotFound)?;
+        if m.game_id != game_id {
+            return Err(Error::GameIdMismatch);
+        }
+        if m.state == MatchState::Cancelled {
+            return Ok(());
+        }
+        if m.state != MatchState::Active {
+            return Err(Error::InvalidState);
+        }
+
+        let client = token::Client::new(&env, &m.token);
+        let refund = stake_i128(&m);
+        Self::ensure_reserve_for_payout(&env, &m.token, refund * 2)?;
+        client
+            .try_transfer(&env.current_contract_address(), &m.player1, &refund)
+            .map_err(|_| Error::TransferFailed)?
+            .map_err(|_| Error::TransferFailed)?;
+        client
+            .try_transfer(&env.current_contract_address(), &m.player2, &refund)
+            .map_err(|_| Error::TransferFailed)?
+            .map_err(|_| Error::TransferFailed)?;
+
+        let previous_state = m.state.clone();
+        m.state = MatchState::Cancelled;
+        m.cancelled_ledger = Some(env.ledger().sequence());
+        Self::store_match(&env, &m);
+        Self::bump_instance_ttl(&env);
+        Self::publish_state_transition(
+            &env,
+            &m,
+            Some(previous_state),
+            MatchState::Cancelled,
+            refund as u128,
+            refund as u128,
+        );
+        env.events().publish(
+            (Symbol::new(&env, "match"), symbol_short!("cancelled")),
+            (match_id, caller, refund, refund),
         );
 
         Ok(())
@@ -2618,11 +2696,7 @@ impl EscrowContract {
         let admin = Self::get_admin(env.clone())?;
 
         let is_arbiter = arbiter.map(|a| a == caller).unwrap_or(false);
-        let is_player = caller == m.player1
-            || caller == m.player2
-            || Self::is_custodial_delegate(&env, &m.player1, &caller)
-            || Self::is_custodial_delegate(&env, &m.player2, &caller);
-        if !is_player && !is_arbiter && caller != admin {
+        if caller != m.player1 && caller != m.player2 && !is_arbiter && caller != admin {
             return Err(Error::Unauthorized);
         }
         caller.require_auth();
@@ -2630,12 +2704,18 @@ impl EscrowContract {
         if m.state != MatchState::PendingResult {
             return Err(Error::InvalidState);
         }
-        // #2076: a draw can only be contested inside its challenge window.
-        if m.pending_winner == OptionalWinner::Some(Winner::Draw) {
-            let prl = m.pending_result_ledger.ok_or(Error::InvalidState)?;
-            if env.ledger().sequence() > prl + Self::get_draw_dispute_window_ledgers(env.clone()) {
-                return Err(Error::DisputeWindowExpired);
-            }
+        // #2076 / #2514: every result can only be contested inside its
+        // challenge window (the draw window for a draw, the dispute window
+        // otherwise). Without this, a losing player could contest a winner
+        // result after the window had closed but before anyone called
+        // `finalize_result`, and hold the payout indefinitely.
+        let pending = match m.pending_winner.clone() {
+            OptionalWinner::Some(w) => w,
+            OptionalWinner::None => return Err(Error::InvalidState),
+        };
+        let prl = m.pending_result_ledger.ok_or(Error::InvalidState)?;
+        if env.ledger().sequence() > prl + Self::window_for(&env, &pending) {
+            return Err(Error::DisputeWindowExpired);
         }
 
         m.state = MatchState::Contested;
@@ -2664,12 +2744,8 @@ impl EscrowContract {
         let arbiter = Self::get_arbiter(env.clone());
         let admin = Self::get_admin(env.clone())?;
         let is_arbiter = arbiter.map(|a| a == caller).unwrap_or(false);
-        let is_player = caller == m.player1
-            || caller == m.player2
-            || Self::is_custodial_delegate(&env, &m.player1, &caller)
-            || Self::is_custodial_delegate(&env, &m.player2, &caller);
 
-        if !is_player && !is_arbiter && caller != admin {
+        if caller != m.player1 && caller != m.player2 && !is_arbiter && caller != admin {
             return Err(Error::Unauthorized);
         }
         caller.require_auth();
@@ -2836,6 +2912,9 @@ mod tests_stake_rules;
 mod tests_payouts;
 
 #[cfg(test)]
+mod tests_allowance_cancel_reserve;
+
+#[cfg(test)]
 mod tests_fees_history;
 
 #[cfg(test)]
@@ -2843,3 +2922,5 @@ mod tests_draws_decimals;
 
 #[cfg(test)]
 mod tests_admin_audit;
+
+mod version;

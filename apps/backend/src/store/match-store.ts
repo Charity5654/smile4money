@@ -204,6 +204,13 @@ export interface MatchStorePort {
   saveSettlementEvidence(evidence: CanonicalSettlementEvidence): Promise<void>;
   getSettlementEvidence(matchId: number): Promise<CanonicalSettlementEvidence | null>;
   getSettlementEvidenceHistory(matchId: number): Promise<CanonicalSettlementEvidence[]>;
+  /**
+   * #2543 — record that the oracle has already verified the result for the
+   * given match/game so retries can skip redundant verification work.
+   */
+  markMatchVerified(matchId: number, gameId: string): Promise<void>;
+  /** #2543 — whether the given game has already been verified. */
+  isMatchVerified(gameId: string): Promise<boolean>;
 }
 
 export class MatchStore implements MatchStorePort {
@@ -211,6 +218,8 @@ export class MatchStore implements MatchStorePort {
   private gameIds = new Set<string>();
   private nextId = 0;
   private evidenceByMatch = new Map<number, CanonicalSettlementEvidence[]>();
+  /** #2543 — gameIds whose match results have already been verified. */
+  private verifiedGameIds = new Set<string>();
   private webhookSubscriptions = new Map<string, WebhookSubscription>();
   private webhookDeliveries = new Map<string, WebhookDelivery & { nextAttemptAt: number; delivered: boolean; lastError?: string }>();
 
@@ -228,6 +237,15 @@ export class MatchStore implements MatchStorePort {
 
   async getSettlementEvidenceHistory(matchId: number): Promise<CanonicalSettlementEvidence[]> {
     return (this.evidenceByMatch.get(matchId) ?? []).map((record) => ({ ...record }));
+  }
+
+  async markMatchVerified(matchId: number, gameId: string): Promise<void> {
+    void matchId;
+    this.verifiedGameIds.add(gameId);
+  }
+
+  async isMatchVerified(gameId: string): Promise<boolean> {
+    return this.verifiedGameIds.has(gameId);
   }
 
   async createMatch(payload: CreateMatchPayload): Promise<MatchRecord> {
@@ -620,6 +638,7 @@ export class MatchStore implements MatchStorePort {
     this.gameIds.clear();
     this.nextId = 0;
     this.evidenceByMatch.clear();
+    this.verifiedGameIds.clear();
     this.webhookSubscriptions.clear();
     this.webhookDeliveries.clear();
   }

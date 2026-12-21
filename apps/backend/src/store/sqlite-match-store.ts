@@ -9,7 +9,7 @@ import sqlite3 from 'sqlite3';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
-import type { CanonicalSettlementEvidence, CreateMatchPayload, isMatchState, MatchRecord, MatchStorePort } from './match-store.js';
+import type { CanonicalSettlementEvidence, CreateMatchPayload, isMatchState, MatchRecord, MatchStorePort, VerifiedMatchRecord } from './match-store.js';
 import type { MatchState, MatchStateChange, WebhookDelivery, WebhookSubscription } from './match-store.js';
 import type { MatchQueryFilters, MatchQueryPage, MatchStatistics } from './match-store.js';
 import { computeIdentityHash } from '../services/player-identity.js';
@@ -85,9 +85,6 @@ function readMatch(row: any): MatchRecord {
     resultSubmittedAt: row.resultSubmittedAt ?? undefined,
     disputeDeadline: row.disputeDeadline ?? undefined,
     cancellationReason: row.cancellationReason ?? undefined,
-    adjournedAt: row.adjournedAt ?? undefined,
-    resumptionUrl: row.resumptionUrl ?? undefined,
-    custodialWallet: row.custodialWallet === 1 || row.custodialWallet === true ? true : undefined,
   };
 }
 
@@ -185,14 +182,24 @@ export class SqliteMatchStore implements MatchStorePort {
         }
 
         await applySqliteMigrations(db, SQLITE_SCHEMA_MIGRATIONS['match-store']);
-        // #2554/#2556 — Adjournment tracking and custodial wallet flag columns.
-        // Added idempotently so existing databases are upgraded in place.
-        await this.ensureAdjournmentAndCustodyColumns(db);
+        // #2543 — Incremental match verification. Tracks matches the oracle has
+        // already verified so retries can skip redundant API calls. Created
+        // idempotently so existing databases pick it up on next start.
+        await runAsync(
+          db,
+          `CREATE TABLE IF NOT EXISTS verified_matches (
+             matchId INTEGER PRIMARY KEY,
+             gameId TEXT,
+             verifiedAt INTEGER NOT NULL,
+             source TEXT
+           )`,
+        );
         // #2133/#2134 — Supporting indexes for match search/filter and pagination.
         await runAsync(db, 'CREATE INDEX IF NOT EXISTS idx_matches_state ON matches(state)');
         await runAsync(db, 'CREATE INDEX IF NOT EXISTS idx_matches_stake ON matches(stakeAmount)');
         await runAsync(db, 'CREATE INDEX IF NOT EXISTS idx_matches_player1 ON matches(player1)');
         await runAsync(db, 'CREATE INDEX IF NOT EXISTS idx_matches_player2 ON matches(player2)');
+        await runAsync(db, 'CREATE INDEX IF NOT EXISTS idx_verified_matches_gameId ON verified_matches(gameId)');
         await runAsync(db, "DELETE FROM settlement_evidence WHERE evaluatedAt < datetime('now', '-30 days')");
         const row = await new Promise<{ nextId: number }>((resolve, reject) =>
           db.get('SELECT COALESCE(MAX(matchId), -1) + 1 AS nextId FROM matches', (error, result: { nextId: number } | undefined) =>
@@ -223,30 +230,6 @@ export class SqliteMatchStore implements MatchStorePort {
     return this.withConnection((db) => getCurrentSchemaVersion(db));
   }
 
-  /**
-   * #2554/#2556 — Ensure the adjournment (adjournedAt, resumptionUrl) and
-   * custodial wallet (custodialWallet) columns exist on the matches table.
-   * SQLite has no ADD COLUMN IF NOT EXISTS, so we inspect table_info first.
-   */
-  private async ensureAdjournmentAndCustodyColumns(db: sqlite3.Database): Promise<void> {
-    const columns = await new Promise<Array<{ name: string }>>((resolve, reject) =>
-      db.all('PRAGMA table_info(matches)', (err: Error | null, rows: Array<{ name: string }>) =>
-        err ? reject(err) : resolve(rows ?? []),
-      ),
-    );
-    const existing = new Set(columns.map((c) => c.name));
-    if (!existing.has('adjournedAt')) {
-      await runAsync(db, 'ALTER TABLE matches ADD COLUMN adjournedAt INTEGER');
-    }
-    if (!existing.has('resumptionUrl')) {
-      await runAsync(db, 'ALTER TABLE matches ADD COLUMN resumptionUrl TEXT');
-    }
-    if (!existing.has('custodialWallet')) {
-      await runAsync(db, 'ALTER TABLE matches ADD COLUMN custodialWallet INTEGER DEFAULT 0');
-    }
-    await runAsync(db, 'CREATE INDEX IF NOT EXISTS idx_matches_adjournedAt ON matches(adjournedAt)');
-  }
-
   async createMatch(payload: CreateMatchPayload): Promise<MatchRecord> {
     // #1720 — see match-store.ts's MatchStore.createMatch for the rationale;
     // kept identical here so both store implementations bind the same way.
@@ -259,8 +242,8 @@ export class SqliteMatchStore implements MatchStorePort {
       (db) =>
         new Promise((resolve, reject) => {
           const stmt = db.prepare(
-            `INSERT INTO matches (matchId, player1, player2, player1Username, player2Username, stakeAmount, token, gameId, platform, state, identityHash, cancellationReason, custodialWallet)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?, ?, ?)`,
+            `INSERT INTO matches (matchId, player1, player2, player1Username, player2Username, stakeAmount, token, gameId, platform, state, identityHash, cancellationReason)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?, ?)`,
           );
 
           const matchId = this.nextId++;
@@ -276,7 +259,6 @@ export class SqliteMatchStore implements MatchStorePort {
             payload.platform,
             identityHash,
             payload.cancellationReason ?? null,
-            payload.custodialWallet ? 1 : 0,
             function (this: sqlite3.RunResult, err: Error | null) {
               if (err) {
                 reject(err);
@@ -295,7 +277,6 @@ export class SqliteMatchStore implements MatchStorePort {
                 state: 'Pending',
                 identityHash: identityHash ?? undefined,
                 cancellationReason: payload.cancellationReason ?? undefined,
-                custodialWallet: payload.custodialWallet ? true : undefined,
               });
             },
           );
@@ -557,96 +538,6 @@ export class SqliteMatchStore implements MatchStorePort {
     });
   }
 
-  /**
-   * #2554 — Mark a match as adjourned (postponed) and record the URL where
-   * the game can be resumed later. Returns the updated record, or null if the
-   * match does not exist or is already in a terminal state.
-   */
-  async adjournMatch(matchId: number, resumptionUrl?: string): Promise<MatchRecord | null> {
-    return this.withConnection(async (db) => {
-      await runAsync(db, 'BEGIN IMMEDIATE');
-      try {
-        const row = await new Promise<any>((resolve, reject) =>
-          db.get('SELECT * FROM matches WHERE matchId = ?', [matchId], (err: Error | null, result: any) => (err ? reject(err) : resolve(result))),
-        );
-        if (!row) {
-          await runAsync(db, 'COMMIT');
-          return null;
-        }
-        const match = readMatch(row);
-        if (match.state === 'Completed' || match.state === 'Cancelled') {
-          await runAsync(db, 'COMMIT');
-          return null;
-        }
-        const adjournedAt = Date.now();
-        await runWithParams(
-          db,
-          'UPDATE matches SET adjournedAt = ?, resumptionUrl = ? WHERE matchId = ?',
-          [adjournedAt, resumptionUrl ?? null, matchId],
-        );
-        await runAsync(db, 'COMMIT');
-        return { ...match, adjournedAt, resumptionUrl: resumptionUrl ?? undefined };
-      } catch (error) {
-        await runAsync(db, 'ROLLBACK').catch(() => undefined);
-        throw error;
-      }
-    });
-  }
-
-  /**
-   * #2554 — Resume a previously adjourned match, clearing the adjournment
-   * markers. Returns the updated record, or null if the match does not exist
-   * or was not adjourned.
-   */
-  async resumeMatch(matchId: number): Promise<MatchRecord | null> {
-    return this.withConnection(async (db) => {
-      await runAsync(db, 'BEGIN IMMEDIATE');
-      try {
-        const row = await new Promise<any>((resolve, reject) =>
-          db.get('SELECT * FROM matches WHERE matchId = ?', [matchId], (err: Error | null, result: any) => (err ? reject(err) : resolve(result))),
-        );
-        if (!row) {
-          await runAsync(db, 'COMMIT');
-          return null;
-        }
-        const match = readMatch(row);
-        if (match.adjournedAt === undefined) {
-          await runAsync(db, 'COMMIT');
-          return null;
-        }
-        await runWithParams(
-          db,
-          'UPDATE matches SET adjournedAt = NULL, resumptionUrl = NULL WHERE matchId = ?',
-          [matchId],
-        );
-        await runAsync(db, 'COMMIT');
-        return { ...match, adjournedAt: undefined, resumptionUrl: undefined };
-      } catch (error) {
-        await runAsync(db, 'ROLLBACK').catch(() => undefined);
-        throw error;
-      }
-    });
-  }
-
-  /**
-   * #2554 — List all matches that are currently adjourned, ordered by the
-   * time they were adjourned (oldest first).
-   */
-  async listAdjournedMatches(): Promise<MatchRecord[]> {
-    return this.withConnection(
-      (db) =>
-        new Promise((resolve, reject) => {
-          db.all(
-            'SELECT * FROM matches WHERE adjournedAt IS NOT NULL ORDER BY adjournedAt ASC, matchId ASC',
-            (err: Error | null, rows: any[]) => {
-              if (err) reject(err);
-              else resolve(rows.map(readMatch));
-            },
-          );
-        }),
-    );
-  }
-
   async createWebhookSubscription(input: Omit<WebhookSubscription, 'createdAt'>): Promise<WebhookSubscription> {
     const now = Date.now();
     await this.withConnection(
@@ -801,6 +692,68 @@ export class SqliteMatchStore implements MatchStorePort {
       })));
   }
 
+  /**
+   * #2543 — Record that a match has been verified by the oracle. Idempotent:
+   * re-marking an already-verified match keeps the original record.
+   */
+  async markMatchVerified(matchId: number, options?: { gameId?: string; source?: string }): Promise<VerifiedMatchRecord> {
+    const verifiedAt = Date.now();
+    await this.withConnection(
+      (db) =>
+        new Promise<void>((resolve, reject) => {
+          db.run(
+            `INSERT INTO verified_matches (matchId, gameId, verifiedAt, source)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(matchId) DO NOTHING`,
+            [matchId, options?.gameId ?? null, verifiedAt, options?.source ?? null],
+            (err: Error | null) => (err ? reject(err) : resolve()),
+          );
+        }),
+    );
+    const stored = await this.getVerifiedMatch(matchId);
+    return stored ?? { matchId, gameId: options?.gameId, verifiedAt, source: options?.source };
+  }
+
+  /**
+   * #2543 — Look up the persisted verification record for a match, if any.
+   */
+  async getVerifiedMatch(matchId: number): Promise<VerifiedMatchRecord | null> {
+    return this.withConnection(
+      (db) =>
+        new Promise((resolve, reject) => {
+          db.get(
+            'SELECT matchId, gameId, verifiedAt, source FROM verified_matches WHERE matchId = ?',
+            [matchId],
+            (err: Error | null, row: any) => {
+              if (err) {
+                reject(err);
+                return;
+              }
+              if (!row) {
+                resolve(null);
+                return;
+              }
+              resolve({
+                matchId: row.matchId,
+                gameId: row.gameId ?? undefined,
+                verifiedAt: row.verifiedAt,
+                source: row.source ?? undefined,
+              });
+            },
+          );
+        }),
+    );
+  }
+
+  /**
+   * #2543 — Whether the oracle has already verified this match. Used to skip
+   * redundant verification work on retry.
+   */
+  async isMatchVerified(matchId: number): Promise<boolean> {
+    const record = await this.getVerifiedMatch(matchId);
+    return record !== null;
+  }
+
   async count(): Promise<number> {
     return this.withConnection(
       (db) =>
@@ -818,6 +771,14 @@ export class SqliteMatchStore implements MatchStorePort {
       (db) =>
         new Promise<void>((resolve, reject) => {
           db.run('DELETE FROM matches', (err: Error | null) => (err ? reject(err) : resolve()));
+        }),
+    ).catch(() => {
+      /* best-effort clear */
+    });
+    this.withConnection(
+      (db) =>
+        new Promise<void>((resolve, reject) => {
+          db.run('DELETE FROM verified_matches', (err: Error | null) => (err ? reject(err) : resolve()));
         }),
     ).catch(() => {
       /* best-effort clear */

@@ -4,7 +4,10 @@ export interface MatchInput {
   token: string;
   gameId: string;
   platform: string;
-  custodial?: boolean;
+  handicapType?: string;
+  handicapValue?: number;
+  handicapSide?: string;
+  handicapDescription?: string;
 }
 
 export interface ValidationIssue {
@@ -18,31 +21,14 @@ export type ValidationResult =
 
 const ALLOWED_PLATFORMS = ['lichess', 'chessdotcom', 'chess.com'];
 const GAME_ID_PATTERN = /^[A-Za-z0-9._-]+$/;
-
-/**
- * Pre-approved custodial wallet addresses (e.g. Ledger custody services).
- * Configured via CUSTODIAL_WALLET_ALLOWLIST as a comma-separated list of addresses.
- */
-export function getCustodialWalletAllowlist(): string[] {
-  const raw = process.env.CUSTODIAL_WALLET_ALLOWLIST ?? '';
-  return raw
-    .split(',')
-    .map((entry) => entry.trim())
-    .filter((entry) => entry.length > 0);
-}
-
-export function isCustodialWallet(address: string): boolean {
-  if (typeof address !== 'string' || !address.trim()) return false;
-  const normalized = address.trim();
-  return getCustodialWalletAllowlist().some(
-    (allowed) => allowed.toLowerCase() === normalized.toLowerCase(),
-  );
-}
+const ALLOWED_HANDICAP_TYPES = ['none', 'odds', 'material'];
+const ALLOWED_HANDICAP_SIDES = ['player1', 'player2', 'alternating'];
+const MAX_HANDICAP_DESCRIPTION = 500;
 
 export function validateMatchInput(input: unknown, address: string): ValidationResult {
   const body = (input ?? {}) as Record<string, unknown>;
   const errors: ValidationIssue[] = [];
-  const { player2, stakeAmount, token, gameId, platform, custodial } = body;
+  const { player2, stakeAmount, token, gameId, platform, handicapType, handicapValue, handicapSide, handicapDescription } = body;
 
   if (typeof player2 !== 'string' || !player2.trim()) {
     errors.push({ field: 'player2', message: 'player2 is required' });
@@ -70,33 +56,61 @@ export function validateMatchInput(input: unknown, address: string): ValidationR
     errors.push({ field: 'player2', message: 'A player cannot create a match against themselves' });
   }
 
-  // Custodial wallets are pre-approved addresses that participate without a
-  // private-key signature. They must be present in the configured allowlist.
-  let isCustodial = false;
-  if (custodial !== undefined && typeof custodial !== 'boolean') {
-    errors.push({ field: 'custodial', message: 'custodial must be a boolean' });
-  } else if (custodial === true) {
-    if (typeof address !== 'string' || !isCustodialWallet(address)) {
-      errors.push({
-        field: 'custodial',
-        message: 'custodial wallet address is not in the pre-approved allowlist',
-      });
+  // Handicap validation
+  let normalizedHandicapType = 'none';
+  if (handicapType !== undefined) {
+    if (typeof handicapType !== 'string' || !ALLOWED_HANDICAP_TYPES.includes(handicapType.toLowerCase())) {
+      errors.push({ field: 'handicapType', message: 'handicapType must be none, odds, or material' });
     } else {
-      isCustodial = true;
+      normalizedHandicapType = handicapType.toLowerCase();
+    }
+  }
+
+  if (normalizedHandicapType !== 'none') {
+    // If handicap is specified, validate related fields
+    if (handicapValue !== undefined) {
+      if (typeof handicapValue !== 'number' || !Number.isSafeInteger(handicapValue) || handicapValue < 0) {
+        errors.push({ field: 'handicapValue', message: 'handicapValue must be a non-negative integer' });
+      }
+    }
+
+    if (handicapSide !== undefined) {
+      if (typeof handicapSide !== 'string' || !ALLOWED_HANDICAP_SIDES.includes(handicapSide.toLowerCase())) {
+        errors.push({ field: 'handicapSide', message: 'handicapSide must be player1, player2, or alternating' });
+      }
+    } else {
+      errors.push({ field: 'handicapSide', message: 'handicapSide is required when handicapType is specified' });
+    }
+
+    if (handicapDescription !== undefined) {
+      if (typeof handicapDescription !== 'string' || handicapDescription.length > MAX_HANDICAP_DESCRIPTION) {
+        errors.push({ field: 'handicapDescription', message: `handicapDescription must be a string under ${MAX_HANDICAP_DESCRIPTION} characters` });
+      }
     }
   }
 
   if (errors.length) return { ok: false, errors };
 
-  return {
-    ok: true,
-    value: {
-      player2: player2 as string,
-      stakeAmount: stakeAmount as number,
-      token: token as string,
-      gameId: gameId as string,
-      platform: (platform as string).toLowerCase(),
-      ...(isCustodial ? { custodial: true } : {}),
-    },
+  const result: MatchInput = {
+    player2: player2 as string,
+    stakeAmount: stakeAmount as number,
+    token: token as string,
+    gameId: gameId as string,
+    platform: (platform as string).toLowerCase(),
   };
+
+  if (normalizedHandicapType !== 'none') {
+    result.handicapType = normalizedHandicapType;
+    if (typeof handicapValue === 'number') {
+      result.handicapValue = handicapValue;
+    }
+    if (typeof handicapSide === 'string') {
+      result.handicapSide = handicapSide.toLowerCase();
+    }
+    if (typeof handicapDescription === 'string') {
+      result.handicapDescription = handicapDescription;
+    }
+  }
+
+  return { ok: true, value: result };
 }

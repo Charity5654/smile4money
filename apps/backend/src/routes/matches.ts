@@ -19,14 +19,11 @@ import {
   type ExportFormat,
 } from '../services/export';
 import { validateMatchInput } from '../services/validation';
-import {
-  adjournMatch,
-  isCustodialAddress,
-  resumeMatch,
-  type MatchServiceResult,
-} from '../services/match-service';
 
 export const matchesRouter = Router();
+
+const MATCH_LIST_PROJECTION =
+  '-evidence -submission -resultSubmission -retryHistory -submissionAttempts';
 
 function playerAddress(req: Request): string {
   return (req as AuthenticatedRequest).playerAddress ?? '';
@@ -45,8 +42,12 @@ function limitFor(req: Request): number | undefined {
   return parseLimit(req.query.limit ?? req.query.maxResults);
 }
 
-async function findMatches(req: Request): Promise<MatchRecord[]> {
+async function findMatches(
+  req: Request,
+  includeDetails = false,
+): Promise<MatchRecord[]> {
   let query = Match.find(filterFor(req)).sort({ createdAt: -1, _id: 1 });
+  if (!includeDetails) query = query.select(MATCH_LIST_PROJECTION);
   const limit = limitFor(req);
   if (limit !== undefined) query = query.limit(limit);
   return (await query.lean().exec()) as MatchRecord[];
@@ -68,7 +69,7 @@ async function exportMatches(req: Request, res: Response): Promise<void> {
       format = 'csv';
     }
 
-    const matches = await findMatches(req);
+    const matches = await findMatches(req, true);
     res.setHeader('Content-Disposition', `attachment; filename="matches.${format}"`);
     res.setHeader('X-Total-Count', String(matches.length));
 
@@ -94,6 +95,30 @@ async function listMatches(req: Request, res: Response): Promise<void> {
   }
 }
 
+async function getMatchDetails(req: Request, res: Response): Promise<void> {
+  const rawMatchId = req.params.matchId;
+  const matchId = Number(rawMatchId);
+  if (!/^\d+$/.test(rawMatchId) || !Number.isSafeInteger(matchId)) {
+    res.status(400).json({ error: 'Invalid matchId' });
+    return;
+  }
+
+  try {
+    const match = await Match.findOne({
+      $and: [filterFor(req), { matchId }],
+    })
+      .lean()
+      .exec();
+    if (!match) {
+      res.status(404).json({ error: 'Match not found' });
+      return;
+    }
+    res.status(200).json(serializeMatch(match));
+  } catch (error) {
+    failure(res, error);
+  }
+}
+
 async function createMatch(req: Request, res: Response): Promise<void> {
   try {
     if (!req.is('application/json')) {
@@ -102,13 +127,12 @@ async function createMatch(req: Request, res: Response): Promise<void> {
     }
 
     const address = playerAddress(req);
-    const custodial = isCustodialAddress(address);
-    const result = validateMatchInput(req.body, address, { custodial });
+    const result = validateMatchInput(req.body, address);
     if (!result.ok) {
       res.status(400).json({ error: result.errors[0].message, errors: result.errors });
       return;
     }
-    const { player2, stakeAmount, token, gameId, platform } = result.value;
+    const { player2, stakeAmount, token, gameId, platform, handicapType, handicapValue, handicapSide, handicapDescription } = result.value;
 
     if (await Match.exists({ gameId })) {
       res.status(409).json({ error: 'A match with this gameId already exists' });
@@ -116,7 +140,7 @@ async function createMatch(req: Request, res: Response): Promise<void> {
     }
 
     const matchId = (await Match.countDocuments({})) + 1;
-    const created = await Match.create({
+    const matchData: Record<string, unknown> = {
       matchId,
       player1: address,
       player2,
@@ -125,9 +149,16 @@ async function createMatch(req: Request, res: Response): Promise<void> {
       gameId,
       platform,
       state: 'Pending',
-      custodial: custodial || isCustodialAddress(player2),
-    });
+    };
 
+    if (handicapType) {
+      matchData.handicapType = handicapType;
+      if (handicapValue !== undefined) matchData.handicapValue = handicapValue;
+      if (handicapSide) matchData.handicapSide = handicapSide;
+      if (handicapDescription) matchData.handicapDescription = handicapDescription;
+    }
+
+    const created = await Match.create(matchData);
     res.status(201).json(serializeMatch(created));
   } catch (error) {
     failure(res, error);
@@ -207,42 +238,24 @@ async function createBatchMatches(req: Request, res: Response): Promise<void> {
   }
 }
 
-function sendServiceResult(res: Response, result: MatchServiceResult): void {
-  if (!result.ok) {
-    res.status(result.status).json({ error: result.error });
-    return;
-  }
-  res.status(result.status).json(serializeMatch(result.match));
-}
-
-async function adjournMatchHandler(req: Request, res: Response): Promise<void> {
-  try {
-    const result = await adjournMatch(req.params.matchId, playerAddress(req));
-    sendServiceResult(res, result);
-  } catch (error) {
-    failure(res, error);
-  }
-}
-
-async function resumeMatchHandler(req: Request, res: Response): Promise<void> {
-  try {
-    const result = await resumeMatch(req.params.matchId, playerAddress(req));
-    sendServiceResult(res, result);
-  } catch (error) {
-    failure(res, error);
-  }
-}
-
 matchesRouter.use(requireAuth);
-matchesRouter.post('/:matchId/adjourn', adjournMatchHandler);
-matchesRouter.post('/:matchId/resume', resumeMatchHandler);
 matchesRouter.get('/export', exportMatches);
 matchesRouter.get('/export.:format', exportMatches);
 matchesRouter.get('/export/:format', exportMatches);
 matchesRouter.get('/history/export', exportMatches);
+
+// #2533: paginated match history (limit/offset, default 50). Registered ahead
+// of the unpaginated `listMatches` route below, which it supersedes.
+import { eloCheck, listMatchesPage, listPlayerMatchesPage } from './match-pagination';
+matchesRouter.get('/', listMatchesPage);
+matchesRouter.get('/player/:playerId', listPlayerMatchesPage);
+// #2530: Elo validation / optional gap filtering for a prospective pairing.
+matchesRouter.get('/elo-check', eloCheck);
+
 matchesRouter.get('/history/export.:format', exportMatches);
 matchesRouter.get('/history', exportMatches);
 matchesRouter.get('/history.:format', exportMatches);
+matchesRouter.get('/:matchId', getMatchDetails);
 matchesRouter.get('/', listMatches);
 matchesRouter.post('/batch', createBatchMatches);
 matchesRouter.post('/bulk', createBatchMatches);
@@ -251,6 +264,4 @@ matchesRouter.post('/', createMatch);
 
 export const exportMatchesHandler = exportMatches;
 export const createBatchMatchesHandler = createBatchMatches;
-export const adjournMatchHandlerExport = adjournMatchHandler;
-export const resumeMatchHandlerExport = resumeMatchHandler;
 export default matchesRouter;

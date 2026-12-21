@@ -6,6 +6,7 @@
 
 import mongoose from 'mongoose';
 import type { DlqEntry, PersistentQueueStore } from './persistent-queue-store.js';
+import { profileMongoQueries } from '../services/mongo-query-profiler.js';
 
 interface DlqDocument extends mongoose.Document {
   id: string;
@@ -44,6 +45,8 @@ const dlqSchema = new mongoose.Schema<DlqDocument>(
   },
   { collection: 'oracle_dlq' }
 );
+
+profileMongoQueries(dlqSchema, 'oracle_dlq');
 
 const DlqModel = mongoose.model<DlqDocument>('OracleDLQ', dlqSchema);
 
