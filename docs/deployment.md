@@ -69,6 +69,18 @@ The local build should produce identical hashes to the CI artifact.
 - **Stellar deployer account** funded with XLM (testnet XLM is free via Friendbot; mainnet requires real XLM)
 - **`git`** checkout of the repository at the commit to deploy
 
+## In-app feedback
+
+The frontend's **Send feedback** form submits reports to the backend, which creates
+a GitHub issue. Configure the backend with `FEEDBACK_GITHUB_TOKEN`, a server-side
+fine-grained token with **Issues: Read and write** permission for the feedback
+repository. Optionally set
+`FEEDBACK_GITHUB_REPOSITORY` (defaults to `Esbeevybz/smile4money`). Never expose the
+token through a frontend `VITE_` variable. The frontend uses
+`VITE_API_BASE_URL` to reach the backend; set it to the deployed backend URL when
+the frontend and backend are hosted separately. Reports become public GitHub
+issues, so the form warns users not to include sensitive information.
+
 ## Testnet Deployment
 
 ### 1. Create and fund a deployer identity
@@ -182,6 +194,47 @@ VITE_STELLAR_RPC_URL=https://soroban-testnet.stellar.org
 ```
 
 These values are used by the off-chain oracle service and the frontend.
+
+These optional settings tune how the oracle reads from the chess providers. Add
+them to the backend `.env` only when you need a non-default value.
+
+#### Chess.com archive window (`CHESSDOTCOM_ARCHIVE_MONTHS`)
+
+Chess.com has no API for looking up a game by ID. To resolve a Chess.com game,
+the oracle walks the player's monthly archives backwards from the current UTC
+month and stops after `CHESSDOTCOM_ARCHIVE_MONTHS` months.
+
+| Setting | Default | Allowed | Effect |
+|---------|---------|---------|--------|
+| `CHESSDOTCOM_ARCHIVE_MONTHS` | `120` (10 years) | `1`–`600` | Maximum number of monthly archives checked per lookup |
+
+- A game played before the window is treated as **not found**, and its match
+  is not settled automatically. When this happens the oracle logs a
+  `chessdotcom_archive_window_exhausted` warning with the player, game ID,
+  months searched and oldest month checked. Alert on that log line.
+- Each month is one Chess.com request, so a large window costs more requests
+  for games that really don't exist. Keep the default unless matches can
+  reference games older than 10 years.
+- An invalid value (non-integer, `0`, or above `600`) is rejected on the first
+  Chess.com lookup with an explicit error.
+
+#### Provider rate limits and backoff
+
+The fetchers retry a few `429` responses within a single request: Lichess honours
+`Retry-After`, and Chess.com retries with a short backoff. If a provider keeps
+rate-limiting after that, the poller pauses all calls to that provider for an
+exponential window (`PROVIDER_BACKOFF_BASE_MS × 2^(n-1)`, capped at
+`PROVIDER_BACKOFF_MAX_MS`, with ±`PROVIDER_BACKOFF_JITTER`). A `Retry-After` from the
+provider is used as a lower bound. Affected jobs stay queued as in progress and
+retry when the window closes, so no results are lost. The first successful call
+resets the provider.
+
+| Setting | Default | Meaning |
+|---------|---------|---------|
+| `PROVIDER_BACKOFF_BASE_MS` | `5000` | First backoff window |
+| `PROVIDER_BACKOFF_MAX_MS` | `300000` | Cap for one window (5 min) |
+| `PROVIDER_BACKOFF_MAX_RETRIES` | `8` | Consecutive rate limits before `provider_rate_limit_backoff_exhausted` is logged at error level |
+| `PROVIDER_BACKOFF_JITTER` | `0.2` | Random spread (0–1) so instances don't retry in lockstep |
 
 ## Mainnet Prerequisites
 

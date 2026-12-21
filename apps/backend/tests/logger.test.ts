@@ -92,6 +92,27 @@ describe('Structured JSON Logger', () => {
     expect(json.error_code).toBeUndefined();
   });
 
+  it('preserves contract pause alert fields in structured logs', () => {
+    logger.error(
+      {
+        alert: 'degraded',
+        previous_state: 'Active',
+        contract_state: 'Paused',
+      },
+      'contract_paused_alert',
+    );
+
+    const json = JSON.parse(logOutput.join('').trim());
+    expect(json).toMatchObject({
+      level: 'error',
+      severity: 'error',
+      message: 'contract_paused_alert',
+      alert: 'degraded',
+      previous_state: 'Active',
+      contract_state: 'Paused',
+    });
+  });
+
   it('logs structured error type and stack frames without the error message', () => {
     const error = new Error('Bearer token-secret and person@example.com');
     const stellarAddress = `G${'A'.repeat(55)}`;

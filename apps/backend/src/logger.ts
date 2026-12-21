@@ -56,6 +56,8 @@ const ENUM_FIELDS: Record<string, readonly string[]> = {
   operation: ['submit_result', 'has_result', 'fetch_result'],
   config_field: ['endpoint', 'credential'],
   alert: ['degraded', 'ok'],
+  contract_state: ['Active', 'Paused'],
+  previous_state: ['Active', 'Paused', 'unknown'],
   auth_failure_reason: [
     'missing_header',
     'invalid_payload',

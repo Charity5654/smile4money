@@ -12,11 +12,16 @@ import {
 import { PollingJobStore, PollingWorker, parsePollingIntervalMs } from './services/polling.js';
 import ChessPlatformPoller from './services/game-poller.js';
 import { getCurrentLedger } from './services/stellar.js';
-import { retryDlqSubmission, type OracleSubmission } from './services/oracle-submit.js';
+import {
+  retryDlqSubmission,
+  SorobanSettlementClient,
+  type OracleSubmission,
+} from './services/oracle-submit.js';
 import { initializeValidateGameCache } from './services/validate-game-service.js';
 import { createShutdownHandler } from './shutdown.js';
 import { resolveNetworkConfig } from './config/network.js';
 import { startMatchStateSync } from './services/match-state-sync.js';
+import { createContractPauseReader, startContractPauseMonitor } from './services/contract-pause-monitor.js';
 import { startWebhookRetryWorker } from './services/webhooks.js';
 import {
   initializeCredentialStore,
@@ -52,6 +57,8 @@ async function checkResultExistsOnChain(matchId: number): Promise<boolean> {
   return false; // For now, assume it doesn't exist so retries will attempt submission
 }
 
+let guardedOracleSubmit: ((submission: OracleSubmission) => Promise<void>) | undefined;
+
 /**
  * Oracle retry handler for reprocessing DLQ entries.
  *
@@ -61,7 +68,10 @@ async function checkResultExistsOnChain(matchId: number): Promise<boolean> {
  */
 async function retryOracleSubmission(entry: DlqEntry): Promise<void> {
   try {
-    await retryDlqSubmission(entry, submitOracleResultToContract, checkResultExistsOnChain);
+    // #2527: fail fast while the chain keeps failing instead of adding load.
+    guardedOracleSubmit ??= (await import('./services/oracle-submit-breaker.js'))
+      .withOracleSubmitBreaker(submitOracleResultToContract);
+    await retryDlqSubmission(entry, guardedOracleSubmit, checkResultExistsOnChain);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     logger.warn(
@@ -83,6 +93,18 @@ async function main() {
       { network: network.network, rpc_url_overridden: network.rpcUrlOverridden },
       'stellar_network_resolved',
     );
+    let stopContractPauseMonitor: (() => Promise<void>) | undefined;
+    if (network.contracts.escrow) {
+      const pauseReader = createContractPauseReader({
+        rpcUrl: network.rpcUrl,
+        contractId: network.contracts.escrow,
+        networkPassphrase: network.networkPassphrase,
+      });
+      stopContractPauseMonitor = startContractPauseMonitor(pauseReader);
+      logger.info({}, 'contract_pause_monitor_enabled');
+    } else {
+      logger.info({}, 'contract_pause_monitor_disabled_missing_escrow');
+    }
 
     // #2112 — initialize the credential store (and apply its migrations)
     // before any store or the HTTP listener starts, so credential rotation
@@ -99,6 +121,7 @@ async function main() {
     logger.info('Match store initialized');
     const stopWebhookRetryWorker = startWebhookRetryWorker(matchStore);
     let stopMatchStateSync: (() => Promise<void>) | undefined;
+    let settlementClient: SorobanSettlementClient | undefined;
     const chainConfigPresent = [
       process.env.STELLAR_RPC_URL,
       process.env.STELLAR_NETWORK_PASSPHRASE,
@@ -106,13 +129,14 @@ async function main() {
       process.env.CONTRACT_ESCROW,
     ].every((value) => !!value && !value.startsWith('YOUR_'));
     if (chainConfigPresent) {
+      settlementClient = SorobanSettlementClient.fromEnvironment();
       const stateSyncIntervalMs = Number(process.env.MATCH_STATE_SYNC_INTERVAL_MS ?? 15_000);
       if (!Number.isSafeInteger(stateSyncIntervalMs) || stateSyncIntervalMs < 1_000 || stateSyncIntervalMs > 300_000) {
         throw new Error('MATCH_STATE_SYNC_INTERVAL_MS must be an integer between 1000 and 300000');
       }
       stopMatchStateSync = startMatchStateSync(
         matchStore,
-        SorobanSettlementClient.fromEnvironment(),
+        settlementClient,
         stateSyncIntervalMs,
       );
     } else {
@@ -188,6 +212,12 @@ async function main() {
           }
         }
       },
+      onGameCancelled: async (job) => {
+        if (!settlementClient) {
+          throw new Error('Aborted-game refunds require configured Soroban settlement credentials');
+        }
+        await settlementClient.cancelAbortedMatch(job.matchId, job.gameId);
+      },
       onMaxAttemptsExceeded: async (job, reason) => {
         logger.error(
           {
@@ -227,6 +257,7 @@ async function main() {
         await Promise.all([
           stopWebhookRetryWorker(),
           stopMatchStateSync?.(),
+          stopContractPauseMonitor?.(),
         ]);
       },
       closeQueue,

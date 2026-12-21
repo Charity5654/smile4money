@@ -202,6 +202,19 @@ export function createMetricsRouter(
     }
   });
 
+  // #2523: oracle availability (submit circuit, outcomes, last success).
+  router.get("/oracle", async (_req, res, next) => {
+    try {
+      const { renderOracleMetrics } = await import(
+        "../services/oracle-availability-metrics.js"
+      );
+      res.setHeader("Content-Type", "text/plain; version=0.0.4; charset=utf-8");
+      return res.status(200).send(renderOracleMetrics());
+    } catch (error) {
+      return next(error);
+    }
+  });
+
   return router;
 }
 

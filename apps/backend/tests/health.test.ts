@@ -45,6 +45,7 @@ describe('/health endpoint', () => {
         database: { status: 'ok', schemaVersion: 3 },
         stellar_rpc: 'ok',
       },
+      oracle: expect.objectContaining({ available: true, circuit: 'CLOSED' }),
     });
     expect(runHealthCheck).toHaveBeenCalledWith(
       expect.objectContaining({

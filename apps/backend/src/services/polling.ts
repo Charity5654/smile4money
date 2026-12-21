@@ -81,7 +81,7 @@ export interface PollJob {
 }
 
 export interface PollJobStatus {
-  status: 'pending' | 'completed' | 'failed' | 'in_progress' | 'review_required';
+  status: 'pending' | 'completed' | 'failed' | 'in_progress' | 'review_required' | 'cancelled';
   decisionId?: number;
   result?: MatchResult;
   reason?: string;
@@ -124,6 +124,9 @@ export interface PollingConfig {
    * @param result - The game outcome reported by the chess platform
    */
   onGameCompleted: (job: PollJob, result: MatchResult, decisionId?: number) => Promise<void>;
+
+  /** Called for an explicitly aborted game; implementation must refund its active match. */
+  onGameCancelled?: (job: PollJob, decisionId?: number) => Promise<void>;
 
   /**
    * Called when a polling job exceeds maxPollingAttempts.
@@ -358,6 +361,11 @@ export class PollingWorker {
       getCurrentLedger: config.getCurrentLedger,
       matchMetrics: config.matchMetrics ?? matchMetrics,
       onGameCompleted: config.onGameCompleted,
+      onGameCancelled:
+        config.onGameCancelled ??
+        (async () => {
+          throw new Error('No aborted-game refund handler is configured');
+        }),
       onMaxAttemptsExceeded: config.onMaxAttemptsExceeded,
     };
   }
@@ -551,6 +559,51 @@ export class PollingWorker {
     if (status.status === 'review_required') {
       this.store.removeJob(job.id);
       logger.warn({ match_id: job.matchId, game_id: job.gameId }, 'polling_job_quarantined');
+      return;
+    }
+    if (status.status === 'cancelled') {
+      try {
+        await this.config.onGameCancelled(job, status.decisionId);
+        this.store.completeJob(job.id);
+        logger.info(
+          { match_id: job.matchId, game_id: job.gameId },
+          'polling_job_aborted_match_refunded',
+        );
+      } catch (callbackErr) {
+        const reason = `Aborted-game refund failed: ${
+          callbackErr instanceof Error ? callbackErr.message : String(callbackErr)
+        }`;
+        logger.error(
+          { match_id: job.matchId, game_id: job.gameId, error: reason },
+          'polling_job_aborted_refund_failed',
+        );
+        if (job.pollingAttempt >= this.config.maxPollingAttempts) {
+          this.store.removeJob(job.id);
+          await this.config.onMaxAttemptsExceeded(job, reason);
+        } else {
+          const nextDelay = calculateNextPollDelay(
+            job.pollingAttempt,
+            this.config.pollingIntervalMs,
+            this.config.backoffMultiplier,
+          );
+          const timer = setTimeout(() => {
+            if (this.stopped) return;
+            this.track(
+              this.pollJob(job).catch((err) => {
+                logger.error(
+                  {
+                    match_id: job.matchId,
+                    game_id: job.gameId,
+                    error: err instanceof Error ? err.message : String(err),
+                  },
+                  'polling_job_requeue_failed',
+                );
+              }),
+            );
+          }, nextDelay);
+          this.timers.set(job.id, timer);
+        }
+      }
       return;
     }
     if (status.status === 'in_progress') {

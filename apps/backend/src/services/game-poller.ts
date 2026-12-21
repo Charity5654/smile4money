@@ -19,6 +19,7 @@ import {
 import type { GamePoller, PollJob, PollJobStatus } from './polling.js';
 import logger from '../logger.js';
 import { ProviderFetchError } from '../fetchers/provider-validation.js';
+import { providerBackpressure } from './provider-backpressure.js';
 
 /**
  * Create a game poller that fetches results from chess platform APIs.
@@ -42,6 +43,15 @@ export class ChessPlatformPoller implements GamePoller {
    * @returns PollJobStatus with status='in_progress', 'completed', or 'failed'
    */
   async poll(job: PollJob): Promise<PollJobStatus> {
+    // (#2521) While a provider is in a rate-limit backoff window, do not call it
+    // at all. The job stays queued and is retried once the window closes.
+    const backoffMs = providerBackpressure.remainingMs(job.platform);
+    if (backoffMs > 0) {
+      return {
+        status: 'in_progress',
+        reason: `Provider ${job.platform} rate limited; backing off for ${Math.ceil(backoffMs / 1000)}s`,
+      };
+    }
     try {
       if (this.matches && this.evidence) {
         const verified = await verifyGameResult(
@@ -54,6 +64,7 @@ export class ChessPlatformPoller implements GamePoller {
           },
           this.evidence,
         );
+        providerBackpressure.recordSuccess(job.platform);
         if (!verified.ok) {
           if (verified.status === 425) {
             return { status: 'in_progress', reason: verified.error };
@@ -65,6 +76,9 @@ export class ChessPlatformPoller implements GamePoller {
                 : 'failed',
             reason: verified.error,
           };
+        }
+        if (verified.status === 'cancelled') {
+          return { status: 'cancelled', decisionId: verified.decisionId };
         }
         return verified.result === null
           ? { status: 'in_progress' }
@@ -78,6 +92,7 @@ export class ChessPlatformPoller implements GamePoller {
 
       if (job.platform === 'lichess') {
         result = await fetchLichessResult(job.gameId);
+        providerBackpressure.recordSuccess(job.platform);
       } else if (job.platform === 'chessdotcom') {
         if (!job.username) {
           return {
@@ -86,11 +101,20 @@ export class ChessPlatformPoller implements GamePoller {
           };
         }
         result = await fetchChessDotComResult(job.username, job.gameId);
+        providerBackpressure.recordSuccess(job.platform);
       } else {
         return {
           status: 'failed',
           reason: `Unknown platform: ${job.platform}`,
         };
+      }
+
+      if (result.status === 'cancelled') {
+        logger.info(
+          { match_id: job.matchId, game_id: job.gameId, platform: job.platform },
+          'game_aborted_refund_required',
+        );
+        return { status: 'cancelled' };
       }
 
       // Check if game is still in progress
@@ -131,6 +155,7 @@ export class ChessPlatformPoller implements GamePoller {
       }
       // Handle rate limit errors — return 'in_progress' to retry
       if (err instanceof RateLimitError) {
+        providerBackpressure.recordRateLimit(job.platform, err.retryAfterMs);
         logger.warn(
           {
             match_id: job.matchId,
