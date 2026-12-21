@@ -101,7 +101,7 @@ async function createMatch(req: Request, res: Response): Promise<void> {
       res.status(400).json({ error: result.errors[0].message, errors: result.errors });
       return;
     }
-    const { player2, stakeAmount, token, gameId, platform } = result.value;
+    const { player2, stakeAmount, token, gameId, platform, handicapType, handicapValue, handicapSide, handicapDescription } = result.value;
 
     if (await Match.exists({ gameId })) {
       res.status(409).json({ error: 'A match with this gameId already exists' });
@@ -109,7 +109,7 @@ async function createMatch(req: Request, res: Response): Promise<void> {
     }
 
     const matchId = (await Match.countDocuments({})) + 1;
-    const created = await Match.create({
+    const matchData: Record<string, unknown> = {
       matchId,
       player1: address,
       player2,
@@ -118,8 +118,16 @@ async function createMatch(req: Request, res: Response): Promise<void> {
       gameId,
       platform,
       state: 'Pending',
-    });
+    };
 
+    if (handicapType) {
+      matchData.handicapType = handicapType;
+      if (handicapValue !== undefined) matchData.handicapValue = handicapValue;
+      if (handicapSide) matchData.handicapSide = handicapSide;
+      if (handicapDescription) matchData.handicapDescription = handicapDescription;
+    }
+
+    const created = await Match.create(matchData);
     res.status(201).json(serializeMatch(created));
   } catch (error) {
     failure(res, error);
