@@ -157,18 +157,7 @@ async function verifyGameResultCore(
     };
   }
 
-  const priorHistory = evidenceStore ? await evidenceStore.history(gameId) : [];
-  const latestDecision = priorHistory[priorHistory.length - 1];
-  if (
-    latestDecision?.state === 'review_required' ||
-    latestDecision?.state === 'operator_decided'
-  ) {
-    return {
-      ok: false,
-      status: 409,
-      error: 'Result is awaiting operator review',
-    };
-  }
+
 
   // Ensure player identities were captured at match creation
   if (!match.player1Username || !match.player2Username) {
@@ -303,6 +292,31 @@ async function verifyGameResultCore(
     result: apiResult.result,
     status: apiResult.status,
   };
+
+  // Explicitly verify that outcome classification is correct early. This
+  // catches edge cases like stalemate which must always be classified as Draw.
+  const outcomeClassificationError = validateOutcomeClassification(
+    apiResult.status,
+    apiResult.result,
+  );
+  if (outcomeClassificationError) {
+    const decisionId = await appendDecision(ledger, {
+      matchId: match.matchId,
+      gameId,
+      state: 'review_required',
+      reason: `Outcome classification error: ${outcomeClassificationError}`,
+      provider,
+      evidence: apiResult.evidence,
+      recordedAt: evidence.evaluatedAt,
+    });
+    return {
+      ok: false,
+      status: 409,
+      error: 'Outcome classification error',
+      decisionId,
+      details: outcomeClassificationError,
+    };
+  }
 
   const submissionTime = Date.now();
   const gameEndTime = apiResult.endedAt ? Date.parse(apiResult.endedAt) : NaN;
@@ -553,6 +567,34 @@ async function verifyGameResultCore(
     status: apiResult.status,
     message: 'Game result verified. Players match registered identities.',
   };
+}
+
+/**
+ * Validate that a game's outcome classification is correct, especially for
+ * edge cases like stalemate which must always be classified as Draw.
+ *
+ * Returns null if valid, or an error message if invalid.
+ */
+function validateOutcomeClassification(
+  status: string,
+  result: string | null,
+): string | null {
+  // Stalemate and draw statuses must always result in a Draw outcome
+  if (['draw', 'stalemate'].includes(status.toLowerCase())) {
+    if (result !== 'Draw') {
+      return (
+        `Game status is "${status}" but outcome is "${result}". ` +
+        `Stalemate and draw outcomes must always be classified as "Draw".`
+      );
+    }
+  }
+
+  // If the result is not null, it must be a valid MatchResult value
+  if (result !== null && !['Player1Wins', 'Player2Wins', 'Draw'].includes(result)) {
+    return `Invalid outcome classification: "${result}". Must be one of: Player1Wins, Player2Wins, Draw, or null.`;
+  }
+
+  return null;
 }
 
 /**
