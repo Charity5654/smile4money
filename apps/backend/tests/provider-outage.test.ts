@@ -10,6 +10,11 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import ChessPlatformPoller from '../src/services/game-poller.js';
 import { PollingJobStore, PollingWorker, type PollJob } from '../src/services/polling.js';
+import { afterEach as resetAfterEach } from 'vitest';
+import { providerBackpressure } from '../src/services/provider-backpressure.js';
+
+// Rate-limit cases open a provider backoff window (#2521); keep cases independent.
+resetAfterEach(() => providerBackpressure.reset());
 
 vi.mock('../src/fetchers/lichess.js', () => ({
   fetchLichessResult: vi.fn(),

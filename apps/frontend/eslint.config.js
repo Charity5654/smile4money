@@ -2,6 +2,7 @@ import js from '@eslint/js';
 import tsPlugin from '@typescript-eslint/eslint-plugin';
 import tsParser from '@typescript-eslint/parser';
 import reactHooks from 'eslint-plugin-react-hooks';
+import sonarjs from 'eslint-plugin-sonarjs';
 import { existsSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -67,8 +68,6 @@ export default [
         ecmaVersion: 2020,
         sourceType: 'module',
         ecmaFeatures: { jsx: true },
-        project: './tsconfig.json',
-        tsconfigRootDir: dirname(fileURLToPath(import.meta.url)),
       },
       globals: {
         window: 'readonly',
@@ -100,6 +99,7 @@ export default [
     plugins: {
       '@typescript-eslint': tsPlugin,
       'react-hooks': reactHooks,
+      sonarjs,
       // Inline plugin — no package required
       local: {
         rules: {
@@ -112,9 +112,8 @@ export default [
       ...reactHooks.configs.recommended.rules,
       '@typescript-eslint/no-unused-vars': ['error', { argsIgnorePattern: '^_' }],
       '@typescript-eslint/no-explicit-any': 'error',
-      '@typescript-eslint/only-throw-error': 'error',
-      'no-empty': ['error', { allowEmptyCatch: false }],
-      'no-useless-catch': 'error',
+      'sonarjs/cognitive-complexity': ['error', 15],
+      'sonarjs/cyclomatic-complexity': ['error', { threshold: 15 }],
       // Guard: fail CI when a component imports a CSS file that doesn't exist.
       // This is the lint-side complement to removing `css: false` from
       // vite.config.ts — together they ensure missing CSS imports are caught

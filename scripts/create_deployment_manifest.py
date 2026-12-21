@@ -4,6 +4,7 @@
 No secrets, environment dumps, seed phrases, or private keys are included.
 """
 import argparse
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -19,6 +20,8 @@ def main() -> int:
     for flag in ("network", "rpc-url", "network-passphrase", "escrow-id", "oracle-id",
                  "escrow-wasm", "oracle-wasm", "admin", "token", "safe-address"):
         parser.add_argument("--" + flag, required=True)
+    parser.add_argument("--release-version", default=os.environ.get("RELEASE_VERSION"),
+                        help="semantic version being deployed (default: Cargo.toml workspace version)")
     args = parser.parse_args()
     if args.network not in ("testnet", "mainnet"):
         parser.error("network must be testnet or mainnet")
@@ -36,6 +39,12 @@ def main() -> int:
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
         parser.error("invalid source revision")
 
+    # #2522: the semantic version being deployed. Defaults to the workspace
+    # version in Cargo.toml, which is also what the escrow's version() returns.
+    version = args.release_version or workspace_version()
+    if not SEMVER.fullmatch(version):
+        parser.error(f"invalid release version {version!r}; expected MAJOR.MINOR.PATCH")
+
     def digest(path: str) -> str:
         hasher = hashlib.sha256()
         with open(path, "rb") as wasm:
@@ -45,6 +54,8 @@ def main() -> int:
 
     manifest = {
         "schema_version": 1,
+        "release": {"version": version, "tag": f"contracts-v{version}",
+                    "deployed_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")},
         "source": {"revision": revision, "repository": os.environ.get("GITHUB_REPOSITORY", "obajecollinsmicheal-cmd/smile4money")},
         "network": {"name": args.network, "rpc_url": args.rpc_url, "passphrase": args.network_passphrase},
         "contracts": {
@@ -58,8 +69,37 @@ def main() -> int:
         "admin_readback_verified": True,
     }
     output = Path("deployments") / (args.network + ".json")
-    output.parent.mkdir(parents=True, exist_ok=True)
+    # #2522: keep every release's manifest, not just the latest, so the
+    # deployment history of each network stays reviewable.
+    history = Path("deployments") / args.network / f"{version}-{revision[:12]}.json"
     serialized = json.dumps(manifest, sort_keys=True, indent=2) + "\n"
+    for target in (history, output):
+        write_atomically(target, serialized)
+    print(f"Unsigned local manifest written to {output} (history: {history}); "
+          "GitHub CI attestation required before frontend use.")
+    return 0
+
+
+SEMVER = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z.-]+)?")
+
+
+def workspace_version() -> str:
+    """The `[workspace.package] version` from the repository's Cargo.toml."""
+    cargo = Path(__file__).resolve().parent.parent / "Cargo.toml"
+    section = None
+    for line in cargo.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("["):
+            section = stripped
+        elif section == "[workspace.package]":
+            match = re.fullmatch(r'version\s*=\s*"([^"]+)"', stripped)
+            if match:
+                return match.group(1)
+    raise SystemExit("cannot find [workspace.package] version in Cargo.toml")
+
+
+def write_atomically(output: Path, serialized: str) -> None:
+    output.parent.mkdir(parents=True, exist_ok=True)
     tmp_name = None
     try:
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=output.parent,
@@ -71,8 +111,6 @@ def main() -> int:
     finally:
         if tmp_name and os.path.exists(tmp_name):
             os.unlink(tmp_name)
-    print(f"Unsigned local manifest written to {output}; GitHub CI attestation required before frontend use.")
-    return 0
 
 
 if __name__ == "__main__":

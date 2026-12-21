@@ -940,52 +940,91 @@ pub struct ResultEntry {
 
 ### Escrow Contract Errors
 
-```rust
-pub enum Error {
-    MatchNotFound      = 1,  // No match exists for the given match_id
-    AlreadyFunded      = 2,  // Player has already deposited for this match
-    NotFunded          = 3,  // submit_result called before both players deposited
-    Unauthorized       = 4,  // Caller lacks required authorization
-    InvalidState       = 5,  // Operation not allowed in the current match state
-    AlreadyExists      = 6,  // Match ID collision (internal counter error)
-    AlreadyInitialized = 7,  // Contract already initialized (unused; initialize panics instead)
-    Overflow           = 8,  // Match counter would exceed u64::MAX
-    ContractPaused     = 9,  // Contract is paused; mutating operations are blocked
-    InvalidAmount      = 10, // stake_amount â‰¤ 0
-    InvalidGameId      = 11, // game_id is empty or exceeds 64 bytes
-    InvalidPlayers     = 12, // player1 == player2 in create_match
-    GameIdMismatch     = 13, // Oracle submitted result for the wrong game_id
-    DuplicateGameId    = 14, // game_id is already linked to another match
-    TransferFailed     = 15, // Token transfer failed
-    MatchCancelled     = 16, // Deposit rejected â€” match has been cancelled
-    MatchCompleted     = 17, // Deposit rejected — match has already completed
-    InvalidToken      = 22, // Token does not match the configured default (legacy; see E028)
-    InvalidAdmin      = 23, // New admin address is invalid
-    StakeTooLow       = 24, // stake_amount below MIN_STAKE
-    StakeTooHigh      = 25, // stake_amount above MAX_STAKE
-    InsufficientReserve = 26, // Balance too low to cover payout + minimum reserve
-    InvalidAddress    = 27, // A player address is the zero/burn address
-    TokenNotAllowlisted = 28, // Token is not on the admin-managed allowlist
-    TokenAlreadyListed  = 29, // add_token called for an already-allowlisted token
-    TokenNotListed      = 30, // remove_token called for a token that is not allowlisted
-    CannotRemoveDefault = 31, // remove_token called for the contract default token
-}
-}
-```
+Soroban returns these stable numeric codes for escrow failures. Shared errors
+use the same code in the oracle contract where noted. Do not rely on code order
+or renumber a variant; clients should handle unknown codes as generic errors.
+
+| Code | Variant | Meaning |
+|---:|---|---|
+| 1 | `MatchNotFound` | No match exists for the requested ID. |
+| 2 | `AlreadyFunded` | The caller has already deposited for this match. |
+| 3 | `NotFunded` | A result was submitted before both deposits were made. |
+| 4 | `Unauthorized` | Caller is not authorized for this operation. Shared. |
+| 5 | `InvalidState` | The operation is not valid in the match's current state. |
+| 6 | `AlreadyExists` | A match record already exists at the allocated ID. |
+| 7 | `AlreadyInitialized` | The contract has already been initialized. Shared. |
+| 8 | `Overflow` | The match ID counter cannot be incremented safely. |
+| 9 | `ContractPaused` | The contract is paused and this mutation is blocked. |
+| 10 | `InvalidAmount` | The amount must be positive. Shared. |
+| 11 | `InvalidGameId` | Game ID is empty, too long, or has invalid characters. Shared. |
+| 12 | `InvalidPlayers` | The players must be different addresses. |
+| 13 | `GameIdMismatch` | The submitted game ID differs from the match's game ID. |
+| 14 | `DuplicateGameId` | The game ID is already associated with another match. |
+| 15 | `TransferFailed` | A token transfer failed. Shared. |
+| 16 | `MatchCancelled` | A deposit was attempted on a cancelled match. |
+| 17 | `MatchCompleted` | A deposit was attempted on a completed match. |
+| 18 | `NotPaused` | Emergency drain requires the contract to be paused. |
+| 19 | `InsufficientAllowance` | The player has not approved enough tokens. |
+| 20 | `DisputeWindowActive` | Finalization was attempted before the dispute window elapsed. |
+| 21 | `MatchTimedOut` | The match timed out; use the timeout refund flow. |
+| 22 | `InvalidToken` | The supplied token differs from the initialized token. |
+| 23 | `InvalidAdmin` | The new admin address is invalid. Shared. |
+| 24 | `StakeTooLow` | The stake is below the configured minimum. |
+| 25 | `StakeTooHigh` | The stake exceeds the configured maximum. |
+| 26 | `InsufficientReserve` | Contract balance cannot cover the payout and reserve. |
+| 27 | `InvalidAddress` | A player address is invalid, such as a burn address. |
+| 28 | `TokenNotAllowlisted` | The token is not on the admin-managed allowlist. |
+| 29 | `TokenAlreadyListed` | The token is already allowlisted. |
+| 30 | `TokenNotListed` | The token is not allowlisted. |
+| 31 | `CannotRemoveDefault` | The initialized default token cannot be removed. |
+| 32 | `InvalidStakeAmount` | The stake is zero. |
+| 33 | `ActiveMatchExists` | Emergency drain is blocked while a match is active. |
+| 34 | `DisputeWindowExpired` | A result override was attempted after the dispute window. |
+| 35 | `DisputeActive` | The match is currently contested. |
+| 36 | `NotArbiter` | Caller is not the designated arbiter. |
+| 37 | `NotContested` | The match is not in a contested state. |
+| 38 | `NotInitialized` | The contract has not been initialized. |
+| 39 | `TimeoutNotReached` | The active-match timeout has not elapsed. |
+| 40 | `NoPendingDrain` | No emergency drain is awaiting confirmation. |
+| 41 | `DrainApprovalExpired` | The pending drain's approval window elapsed. |
+| 42 | `SameSignerNotAllowed` | The drain initiator cannot also confirm it. |
+| 43 | `TokenNotSep41` | The token does not implement SEP-41. |
+| 44 | `InvalidTokenMetadata` | Token metadata failed validation. |
+| 45 | `InsufficientPermission` | Caller lacks the required role permission. |
+| 46 | `InvalidGameIdFormat` | Game ID does not match the selected platform's format. |
+| 47 | `InvalidStakeLimits` | Stake limits do not satisfy `0 < min <= max <= MAX_STAKE`. |
+| 48 | `InvalidPauseReason` | Pause reason must contain 1–256 bytes. |
+| 49 | `PayoutMismatch` | Payout amounts do not match the declared outcome. |
+| 50 | `NoFailedPayout` | No failed payout exists to retry. |
 
 ### Oracle Contract Errors
 
-```rust
-pub enum Error {
-    Unauthorized       = 1, // Caller is not the admin
-    AlreadySubmitted   = 2, // A result already exists for this match_id
-    ResultNotFound     = 3, // No result submitted for this match_id
-    AlreadyInitialized = 4, // Contract already initialized
-    InvalidGameId      = 5, // game_id is empty or exceeds 64 bytes
-    TransferFailed     = 6, // Token transfer failed
-    InvalidAmount      = 7, // withdraw amount must be > 0
-}
-```
+| Code | Variant | Meaning |
+|---:|---|---|
+| 2 | `AlreadySubmitted` | A result already exists for this match ID. |
+| 3 | `ResultNotFound` | No result exists for the requested match ID. |
+| 4 | `Unauthorized` | Caller is not the registered admin. Shared. |
+| 7 | `AlreadyInitialized` | The contract has already been initialized. Shared. |
+| 10 | `InvalidAmount` | Withdraw amount must be positive. Shared. |
+| 11 | `InvalidGameId` | Game ID is empty, too long, or has invalid characters. Shared. |
+| 15 | `TransferFailed` | A token transfer failed. Shared. |
+| 23 | `InvalidAdmin` | The new admin address is invalid. Shared. |
+| 24 | `NoPendingAdmin` | No admin transfer is awaiting acceptance or cancellation. |
+| 25 | `ReplayDetected` | The result nonce has already been used. |
+| 26 | `InvalidTimestamp` | Result timestamp is outside the match-creation-to-current-time window. |
+| 27 | `MatchAlreadyCompleted` | The match is completed and its result is final. |
+
+### Leaderboard Contract Errors
+
+| Code | Variant | Meaning |
+|---:|---|---|
+| 1 | `AlreadyInitialized` | The contract has already been initialized. |
+| 2 | `Unauthorized` | Caller is not a registered result source. |
+| 3 | `NotInitialized` | The contract has not been initialized. |
+| 4 | `InvalidResult` | Result input is invalid, such as identical players or negative payout. |
+| 5 | `InvalidRange` | Page limit is zero or offset is beyond the available rows. |
+| 6 | `ContractPaused` | Result recording is paused. |
+| 7 | `Overflow` | A leaderboard aggregate exceeds its integer range. |
 
 ---
 
@@ -1552,6 +1591,73 @@ oracle.submit_result(&match_id, &game_id, &MatchResult::Draw);
 
 The off-chain backend (`apps/backend`) exposes `POST /api/matches`, `POST /api/oracle/submit-result`, `POST /api/oracle/validate-result`, `POST /api/validate-game`, and `GET /health`. This section documents its error response contract; see `docs/oracle.md` for the off-chain oracle's design.
 
+### Rate limits
+
+`POST /api/validate-game` is rate limited per client (#2528). The other
+endpoints currently have no request limit.
+
+| Client | Key | Limit |
+|--------|-----|-------|
+| Unauthenticated | client IP (`X-Forwarded-For` is honoured only from configured trusted proxies) | 100 requests, refilled at 100 per 60 s (token bucket) |
+
+- **Limits are per backend instance.** The in-memory store is the default
+  (`RATE_LIMIT_STORE=memory`); with several instances behind a load balancer,
+  set `RATE_LIMIT_STORE=sqlite` for one shared count.
+- **Fails open:** if the counter store errors, the request is allowed and the
+  failure is logged.
+- **Per-tier budgets** (`anonymous` 60/min, `free` 100/min, `pro` 1000/min,
+  `enterprise` 10000/min) are defined in `middleware/rate-limit.ts`
+  (`DEFAULT_RATE_LIMIT_TIERS`). They apply only where a route passes `tiers`;
+  none does yet.
+
+Every response from a rate-limited endpoint carries:
+
+| Header | Meaning |
+|--------|---------|
+| `X-RateLimit-Limit` | Requests allowed in a full bucket. |
+| `X-RateLimit-Remaining` | Requests left right now. |
+| `X-RateLimit-Reset` | Seconds until the bucket is full again. |
+| `Retry-After` | Only on `429`: seconds to wait before retrying. |
+
+When the limit is exceeded the API returns `429 Too Many Requests` with the
+standard error envelope and code `RATE_LIMITED`:
+
+```json
+{ "error": { "code": "RATE_LIMITED", "message": "Too many requests, please try again later" } }
+```
+
+Clients should wait `Retry-After` seconds, then retry with exponential
+backoff. Watch `X-RateLimit-Remaining` to slow down before hitting 429.
+
+The backend's own outbound limits towards Lichess and Chess.com are separate
+and are described in [API_RATE_LIMITING.md](../API_RATE_LIMITING.md).
+
+### Health and monitoring
+
+| Endpoint | Use |
+|----------|-----|
+| `GET /health` (`routes/health.ts`) | Dependency check (database, Stellar RPC, and optionally limiters, queue and providers via the `HEALTH_INCLUDE_*` flags) plus oracle availability (#2523). The body includes an `oracle` block: `available`, `circuit`, `consecutiveFailures`, `retryAfterMs`, `lastSuccessAt`, `lastFailureAt`, `lastError`. Returns `503 SERVICE_UNAVAILABLE` when a dependency is down **or** while the oracle submission circuit is open (`status: "degraded"`, `healthError: "oracle: submission circuit open"`). |
+| `GET /metrics` (`routes/metrics.ts`) | Prometheus: HTTP, DLQ and provider metrics. |
+| `GET /metrics/oracle` | Prometheus: `smile4money_oracle_up`, `smile4money_oracle_submit_circuit_state` (0 closed, 1 half-open, 2 open), `smile4money_oracle_submit_consecutive_failures`, `smile4money_oracle_submissions_total{outcome}`, `smile4money_oracle_last_success_timestamp_seconds`, `smile4money_process_uptime_seconds`. |
+
+**Suggested alerts:**
+- `smile4money_oracle_up == 0` for 5 minutes;
+- `time() - smile4money_oracle_last_success_timestamp_seconds > 3600` while matches are pending;
+- `/health` returning non-200.
+
+**Oracle submission circuit breaker (#2527).** After
+`ORACLE_SUBMIT_CB_FAILURE_THRESHOLD` consecutive failed submissions (default
+5), the circuit opens. Submissions then fail fast with `OracleCircuitOpenError`
+and stay queued.
+
+- **Recovery:** after `ORACLE_SUBMIT_CB_COOLDOWN_MS` (default 30000) one probe
+  is allowed. The circuit closes after `ORACLE_SUBMIT_CB_SUCCESS_THRESHOLD`
+  successes (default 1); a failed probe doubles the cooldown, up to
+  `ORACLE_SUBMIT_CB_MAX_COOLDOWN_MS` (default 600000).
+- **Contract rejections don't count:** replay, bad timestamp, unauthorized and
+  already-completed are refusals from a working service, so they never open
+  the circuit.
+
 ### Result submission pre-validation
 
 `POST /api/oracle/validate-result` accepts the same `matchId`, `gameId`,
@@ -1686,6 +1792,12 @@ credential-like URL parameters in stack frames are redacted before output.
 Set `LOG_LEVEL` to `info`, `warning` (or `warn`), `error`, or `critical` to
 filter records. Configure log-aggregator alerts on `severity=critical` for
 immediate operator attention and `severity=error` for application failures.
+
+Failed authentication requests emit an `auth_failure` warning with a fixed
+reason code and HTTP status; credentials and client IPs are not logged. Five
+failures from the same client within five minutes emit
+`auth_failure_rate_exceeded` once for that window. Configure a log-aggregator
+alert for that event to monitor repeated authentication failures.
 
 ### Example
 
