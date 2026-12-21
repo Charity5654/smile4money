@@ -28,3 +28,5 @@ gh attestation verify deployments/testnet.json \
 ```
 
 This only authenticates build provenance and the exact manifest bytes. It does not prove the frontend has already been deployed, that a contract is free of bugs, or that an admin can authorize every action after subsequent role rotation. Local mainnet manifests are **not signed by this testnet CI workflow** and must not be treated as trusted artifacts without a separate trusted mainnet signing and verification pipeline.
+
+Release numbering, the manifest `release` block and the escrow `version()` function are described in [deployment-versioning.md](deployment-versioning.md) (#2522).

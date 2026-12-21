@@ -197,6 +197,14 @@ export class RateLimitStore implements RateLimitBackend {
   destroy(): void {
     clearInterval(this.cleanupInterval);
   }
+
+  getCapacity(): number {
+    return this.capacity;
+  }
+
+  getRefillIntervalMs(): number {
+    return this.refillIntervalMs;
+  }
 }
 
 interface RateLimitMiddlewareOptions {
@@ -277,29 +285,16 @@ export function createRateLimitMiddleware(
           refillAmount > 0 ? Math.ceil((tokensMissing / refillAmount) * (refillIntervalMs / 1000)) : 0;
         res.setHeader('X-RateLimit-Reset', String(resetSeconds));
 
-        if (!result.allowed) {
-          // Set Retry-After header per RFC 6585
-          if (result.retryAfterSeconds) {
-            res.setHeader('Retry-After', String(result.retryAfterSeconds));
-          }
+    // Set rate limit headers for all responses
+    const remainingTokens = store.getRemainingTokens(clientId);
+    res.setHeader('X-RateLimit-Limit', String(store.getCapacity()));
+    res.setHeader('X-RateLimit-Remaining', String(Math.max(0, remainingTokens)));
 
-          res.status(statusCode).json(errorEnvelope(ErrorCode.RATE_LIMITED, message));
-          return;
-        }
-
-        next();
-      })
-      .catch((error) => {
-        // A rate-limit backend failure (e.g. the shared SQLite file is
-        // temporarily locked) must not take the whole route down with it —
-        // log and fail open, since a brief lapse in rate limiting is a much
-        // smaller problem than refusing all traffic because the limiter
-        // itself errored.
-        logger.error(
-          { error: error instanceof Error ? error.message : String(error) },
-          'rate_limit_backend_error_failing_open',
-        );
-        next();
+    if (!allowed) {
+      res.setHeader('Retry-After', String(Math.max(1, Math.ceil(store.getRefillIntervalMs() / 1000))));
+      return res.status(statusCode).json({
+        error: 'rate_limit_exceeded',
+        message,
       });
   };
 }
@@ -362,21 +357,10 @@ export async function createRateLimitStore(
 
 /**
  * Extract the client's IP address from the request.
- *
- * The X-Forwarded-For header is only honored when the request arrives directly
- * from a trusted proxy; otherwise a client could spoof the header to cycle
- * through fake IPs and bypass per-IP rate limiting.
+ * Uses Express forwarding only when trust proxy is explicitly configured.
  */
-export function getClientIp(req: Request, trustedProxies: string[]): string {
-  const remoteAddress = req.socket.remoteAddress || 'unknown';
-
-  if (trustedProxies.includes(remoteAddress)) {
-    const forwarded = req.header('X-Forwarded-For');
-    if (forwarded) {
-      // X-Forwarded-For can be a comma-separated list; take the first IP (the original client)
-      return forwarded.split(',')[0].trim();
-    }
-  }
-
-  return remoteAddress;
+function getClientIp(req: Request): string {
+  // Express only derives req.ip from forwarding headers when trust proxy is
+  // explicitly configured by the deployment.
+  return req.ip || req.socket.remoteAddress || 'unknown';
 }

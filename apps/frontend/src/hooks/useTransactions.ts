@@ -28,6 +28,49 @@ export interface CreateMatchInput {
 
 type ClaimBurnMode = 'claim' | 'burn';
 
+const API_BASE = '/api/v1';
+
+/**
+ * Custodial wallet metadata returned by the backend for pre-approved custodial
+ * addresses. When present, transactions are signed by the custody provider
+ * instead of the player's browser wallet.
+ */
+export interface CustodialWalletInfo {
+  address: string;
+  provider: string;
+  approved: boolean;
+}
+
+async function fetchCustodialWallet(address: string): Promise<CustodialWalletInfo | null> {
+  const response = await fetch(`${API_BASE}/wallets/custodial/${encodeURIComponent(address)}`);
+  if (response.status === 404) return null;
+  const body = await response.json();
+  if (!response.ok) throw new Error(body.error ?? 'Failed to resolve custodial wallet');
+  return body as CustodialWalletInfo;
+}
+
+/**
+ * Submit an unsigned transaction to the custody provider for delegated signing
+ * and broadcast. Only pre-approved custodial addresses are accepted.
+ */
+async function submitCustodialTransaction(
+  xdr: string,
+  network: Network,
+  wallet: CustodialWalletInfo,
+): Promise<string> {
+  if (!wallet.approved) {
+    throw new Error('Custodial wallet is not pre-approved for delegated signing');
+  }
+  const response = await fetch(`${API_BASE}/wallets/custodial/sign`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ address: wallet.address, provider: wallet.provider, xdr, network }),
+  });
+  const body = await response.json();
+  if (!response.ok) throw new Error(body.error ?? 'Custodial signing failed');
+  return body.hash;
+}
+
 function getNetworkPassphrase(network: Network): string {
   return NETWORK_PASSPHRASES[network] ?? Networks.TESTNET;
 }
@@ -51,7 +94,7 @@ export async function signAndSubmitTransaction(
   const { signedTxXdr } = await window.freighterApi.signTransaction(xdr, { networkPassphrase });
   if (sponsored) {
     if (network !== 'testnet') throw new Error('Sponsorship is testnet only');
-    const response = await fetch('/api/transactions/sponsor', {
+    const response = await fetch(`${API_BASE}/transactions/sponsor`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ signedTxXdr, optIn: true }),
@@ -88,6 +131,19 @@ export function useTransactions(
     if (!address) {
       throw new Error('Wallet not connected');
     }
+  };
+
+  /**
+   * Submit a prepared escrow call. If the connected address is a pre-approved
+   * custodial wallet, signing is delegated to the custody provider; otherwise
+   * the transaction is signed with Freighter as before.
+   */
+  const submitEscrowCall = async (xdrTx: string): Promise<string> => {
+    const custodial = await fetchCustodialWallet(address!);
+    if (custodial) {
+      return submitCustodialTransaction(xdrTx, network, custodial);
+    }
+    return submit(xdrTx);
   };
 
   const handleClaim = async (amount: string): Promise<string> => {
@@ -142,7 +198,7 @@ export function useTransactions(
         nativeToScVal(data.platform === 'lichess' ? 'Lichess' : 'ChessDotCom', { type: 'symbol' }),
       ]),
     ]);
-    const hash = await submit(xdrTx);
+    const hash = await submitEscrowCall(xdrTx);
     const result = await escrowServer(passphrase).pollTransaction(hash);
     if (result.status !== 'SUCCESS' || !result.returnValue)
       throw new Error('Match creation failed');
@@ -157,7 +213,7 @@ export function useTransactions(
       nativeToScVal(BigInt(matchId), { type: 'u64' }),
       addressValue(address!),
     ]);
-    const hash = await submit(tx);
+    const hash = await submitEscrowCall(tx);
     const result = await escrowServer(passphrase).pollTransaction(hash);
     if (result.status !== 'SUCCESS') throw new Error('Deposit failed');
   };

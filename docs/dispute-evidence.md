@@ -41,22 +41,18 @@ appear, and a seed in a failure reason blocks the export.
 
 ## Retrieval procedure
 
-Evidence is available through the operator-only API and the CLI. The API requires a valid
-authenticated wallet token whose address is included in `ORACLE_ADMIN_ADDRESSES`; player tokens
-cannot retrieve another match's evidence.
+Evidence is available through the public API and the CLI.
 
-1. **Get the game ID from the ticket.** Never ask the player for a secret key or seed phrase.
+1. **Get the match ID from the ticket.** Never ask the player for a secret key or seed phrase.
    They are never needed.
-2. **Fetch the bundle from the API** using an operator token:
+2. **Fetch the bundle from the API**:
 
    ```http
-   GET /api/oracle/evidence?game_id=<gameId>
-   Authorization: Bearer <operator-token>
+   GET /api/oracle/evidence/<matchId>
    ```
 
-   The endpoint refreshes provider data and returns the evidence bundle. It returns `403` for
-   authenticated addresses not listed in `ORACLE_ADMIN_ADDRESSES`, `401` without valid
-   authentication, and `404` when no match is recorded for the game ID.
+   The endpoint refreshes provider data and returns the evidence bundle. It returns `400` for
+   an invalid match ID and `404` when no match is recorded for that ID.
 
    Or export from a shell with access to the backend environment and data volume:
 

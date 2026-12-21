@@ -95,6 +95,19 @@ describe('ChessPlatformPoller platform selection (#1721)', () => {
     expect(mockFetchLichess).not.toHaveBeenCalled();
   });
 
+  it('returns a cancellation status for an explicitly aborted game', async () => {
+    mockFetchLichess.mockResolvedValue({
+      gameId: 'game-abc',
+      ...providerMetadata('lichess', null),
+      status: 'cancelled',
+      whitePlayer: 'alice',
+      blackPlayer: 'bob',
+      result: null,
+    });
+
+    await expect(poller.poll(makeJob())).resolves.toEqual({ status: 'cancelled' });
+  });
+
   it('retries polling when provider has not confirmed the game end time', async () => {
     const matches = new MatchStore();
     await matches.createMatch({

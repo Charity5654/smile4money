@@ -9,7 +9,7 @@ import sqlite3 from 'sqlite3';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
-import type { CanonicalSettlementEvidence, CreateMatchPayload, isMatchState, MatchRecord, MatchStorePort } from './match-store.js';
+import type { CanonicalSettlementEvidence, CreateMatchPayload, isMatchState, MatchRecord, MatchStorePort, VerifiedMatchRecord } from './match-store.js';
 import type { MatchState, MatchStateChange, WebhookDelivery, WebhookSubscription } from './match-store.js';
 import type { MatchQueryFilters, MatchQueryPage, MatchStatistics } from './match-store.js';
 import { computeIdentityHash } from '../services/player-identity.js';
@@ -17,6 +17,15 @@ import { randomUUID } from 'node:crypto';
 import { SqliteConnectionPool } from './sqlite-connection-pool.js';
 import { getCurrentSchemaVersion, applySqliteMigrations } from './sqlite-migrations.js';
 import { SQLITE_SCHEMA_MIGRATIONS } from './sqlite-schema-migrations.js';
+
+export interface AdminAuditEntry {
+  auditIndex: number;
+  action: string;
+  caller: string;
+  ledger: number;
+  timestamp: number;
+  params: string;
+}
 
 // #2115 — Dispute window enforcement.
 // The dispute window duration is configurable via DISPUTE_WINDOW_MS.
@@ -182,11 +191,24 @@ export class SqliteMatchStore implements MatchStorePort {
         }
 
         await applySqliteMigrations(db, SQLITE_SCHEMA_MIGRATIONS['match-store']);
+        // #2543 — Incremental match verification. Tracks matches the oracle has
+        // already verified so retries can skip redundant API calls. Created
+        // idempotently so existing databases pick it up on next start.
+        await runAsync(
+          db,
+          `CREATE TABLE IF NOT EXISTS verified_matches (
+             matchId INTEGER PRIMARY KEY,
+             gameId TEXT,
+             verifiedAt INTEGER NOT NULL,
+             source TEXT
+           )`,
+        );
         // #2133/#2134 — Supporting indexes for match search/filter and pagination.
         await runAsync(db, 'CREATE INDEX IF NOT EXISTS idx_matches_state ON matches(state)');
         await runAsync(db, 'CREATE INDEX IF NOT EXISTS idx_matches_stake ON matches(stakeAmount)');
         await runAsync(db, 'CREATE INDEX IF NOT EXISTS idx_matches_player1 ON matches(player1)');
         await runAsync(db, 'CREATE INDEX IF NOT EXISTS idx_matches_player2 ON matches(player2)');
+        await runAsync(db, 'CREATE INDEX IF NOT EXISTS idx_verified_matches_gameId ON verified_matches(gameId)');
         await runAsync(db, "DELETE FROM settlement_evidence WHERE evaluatedAt < datetime('now', '-30 days')");
         const row = await new Promise<{ nextId: number }>((resolve, reject) =>
           db.get('SELECT COALESCE(MAX(matchId), -1) + 1 AS nextId FROM matches', (error, result: { nextId: number } | undefined) =>
@@ -215,6 +237,93 @@ export class SqliteMatchStore implements MatchStorePort {
 
   async getSchemaVersion(): Promise<number> {
     return this.withConnection((db) => getCurrentSchemaVersion(db));
+  }
+
+  async nextAdminAuditIndex(): Promise<number> {
+    return this.withConnection(
+      (db) =>
+        new Promise((resolve, reject) => {
+          db.get(
+            'SELECT COALESCE(MAX(auditIndex), -1) + 1 AS nextIndex FROM admin_action_audit',
+            (error, row: { nextIndex: number } | undefined) =>
+              error ? reject(error) : resolve(row?.nextIndex ?? 0),
+          );
+        }),
+    );
+  }
+
+  async appendAdminAuditEntries(entries: readonly AdminAuditEntry[]): Promise<void> {
+    if (entries.length === 0) return;
+    for (const entry of entries) {
+      if (
+        !Number.isSafeInteger(entry.auditIndex) ||
+        entry.auditIndex < 0 ||
+        !entry.action ||
+        !entry.caller ||
+        !Number.isSafeInteger(entry.ledger) ||
+        entry.ledger < 0 ||
+        !Number.isSafeInteger(entry.timestamp) ||
+        entry.timestamp < 0
+      ) {
+        throw new Error('Invalid admin audit entry');
+      }
+    }
+
+    await this.withConnection(async (db) => {
+      await runAsync(db, 'BEGIN IMMEDIATE');
+      try {
+        for (const entry of entries) {
+          await runWithParams(
+            db,
+            `INSERT OR IGNORE INTO admin_action_audit
+              (auditIndex, action, caller, ledger, timestamp, params)
+             VALUES (?, ?, ?, ?, ?, ?)`,
+            [
+              entry.auditIndex,
+              entry.action,
+              entry.caller,
+              entry.ledger,
+              entry.timestamp,
+              entry.params,
+            ],
+          );
+        }
+        await runAsync(db, 'COMMIT');
+      } catch (error) {
+        await runAsync(db, 'ROLLBACK').catch(() => undefined);
+        throw error;
+      }
+    });
+  }
+
+  async getAdminAuditEntries(
+    start = 0,
+    limit = 100,
+  ): Promise<AdminAuditEntry[]> {
+    if (
+      !Number.isSafeInteger(start) ||
+      start < 0 ||
+      !Number.isSafeInteger(limit) ||
+      limit < 1 ||
+      limit > 1000
+    ) {
+      throw new Error('Invalid admin audit page');
+    }
+    return this.withConnection(
+      (db) =>
+        new Promise((resolve, reject) => {
+          db.all(
+            `SELECT auditIndex, action, caller, ledger, timestamp, params
+             FROM admin_action_audit
+             WHERE auditIndex >= ?
+             ORDER BY auditIndex ASC
+             LIMIT ?`,
+            [start, limit],
+            (error, rows: AdminAuditEntry[]) =>
+              error ? reject(error) : resolve(rows ?? []),
+          );
+        }),
+    );
   }
 
   async createMatch(payload: CreateMatchPayload): Promise<MatchRecord> {
@@ -679,6 +788,68 @@ export class SqliteMatchStore implements MatchStorePort {
       })));
   }
 
+  /**
+   * #2543 — Record that a match has been verified by the oracle. Idempotent:
+   * re-marking an already-verified match keeps the original record.
+   */
+  async markMatchVerified(matchId: number, options?: { gameId?: string; source?: string }): Promise<VerifiedMatchRecord> {
+    const verifiedAt = Date.now();
+    await this.withConnection(
+      (db) =>
+        new Promise<void>((resolve, reject) => {
+          db.run(
+            `INSERT INTO verified_matches (matchId, gameId, verifiedAt, source)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(matchId) DO NOTHING`,
+            [matchId, options?.gameId ?? null, verifiedAt, options?.source ?? null],
+            (err: Error | null) => (err ? reject(err) : resolve()),
+          );
+        }),
+    );
+    const stored = await this.getVerifiedMatch(matchId);
+    return stored ?? { matchId, gameId: options?.gameId, verifiedAt, source: options?.source };
+  }
+
+  /**
+   * #2543 — Look up the persisted verification record for a match, if any.
+   */
+  async getVerifiedMatch(matchId: number): Promise<VerifiedMatchRecord | null> {
+    return this.withConnection(
+      (db) =>
+        new Promise((resolve, reject) => {
+          db.get(
+            'SELECT matchId, gameId, verifiedAt, source FROM verified_matches WHERE matchId = ?',
+            [matchId],
+            (err: Error | null, row: any) => {
+              if (err) {
+                reject(err);
+                return;
+              }
+              if (!row) {
+                resolve(null);
+                return;
+              }
+              resolve({
+                matchId: row.matchId,
+                gameId: row.gameId ?? undefined,
+                verifiedAt: row.verifiedAt,
+                source: row.source ?? undefined,
+              });
+            },
+          );
+        }),
+    );
+  }
+
+  /**
+   * #2543 — Whether the oracle has already verified this match. Used to skip
+   * redundant verification work on retry.
+   */
+  async isMatchVerified(matchId: number): Promise<boolean> {
+    const record = await this.getVerifiedMatch(matchId);
+    return record !== null;
+  }
+
   async count(): Promise<number> {
     return this.withConnection(
       (db) =>
@@ -696,6 +867,14 @@ export class SqliteMatchStore implements MatchStorePort {
       (db) =>
         new Promise<void>((resolve, reject) => {
           db.run('DELETE FROM matches', (err: Error | null) => (err ? reject(err) : resolve()));
+        }),
+    ).catch(() => {
+      /* best-effort clear */
+    });
+    this.withConnection(
+      (db) =>
+        new Promise<void>((resolve, reject) => {
+          db.run('DELETE FROM verified_matches', (err: Error | null) => (err ? reject(err) : resolve()));
         }),
     ).catch(() => {
       /* best-effort clear */

@@ -59,6 +59,7 @@ const entry = (
 function deps(overrides: Partial<EvidenceDeps> = {}): EvidenceDeps {
   return {
     findMatch: async (gameId) => (gameId === MATCH.gameId ? MATCH : null),
+    findMatchById: async (matchId) => (matchId === MATCH.matchId ? MATCH : null),
     listDlqEntries: async () => [
       entry("d1", { matchId: 7, gameId: "fxGame07", result: "Player1Wins" }),
       entry(

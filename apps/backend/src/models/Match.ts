@@ -1,4 +1,5 @@
 import mongoose, { Schema, type Model } from 'mongoose';
+import { profileMongoQueries } from '../services/mongo-query-profiler.js';
 
 export interface MatchRecord {
   matchId?: number;
@@ -31,6 +32,10 @@ export interface MatchRecord {
   lastAttemptAt?: Date;
   depositedByPlayer1?: boolean;
   depositedByPlayer2?: boolean;
+  handicapType?: string;
+  handicapValue?: number;
+  handicapSide?: string;
+  handicapDescription?: string;
   createdAt?: Date;
   updatedAt?: Date;
 }
@@ -67,9 +72,15 @@ const matchSchema = new Schema<MatchRecord>(
     lastAttemptAt: { type: Date },
     depositedByPlayer1: { type: Boolean },
     depositedByPlayer2: { type: Boolean },
+    handicapType: { type: String, enum: ['none', 'odds', 'material'], default: 'none' },
+    handicapValue: { type: Number },
+    handicapSide: { type: String, enum: ['player1', 'player2', 'alternating'] },
+    handicapDescription: { type: String },
   },
   { timestamps: true, strict: false, collection: 'matches' },
 );
+
+profileMongoQueries(matchSchema, 'matches');
 
 export const Match: Model<MatchRecord> =
   (mongoose.models.Match as Model<MatchRecord>) ?? mongoose.model<MatchRecord>('Match', matchSchema);

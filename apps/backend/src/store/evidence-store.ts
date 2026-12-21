@@ -18,6 +18,7 @@ export interface Decision {
   state:
     | 'review_required'
     | 'verified'
+    | 'cancelled'
     | 'in_progress'
     | 'retry_requested'
     | 'provider_changed'

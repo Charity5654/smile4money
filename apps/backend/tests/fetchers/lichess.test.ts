@@ -3,7 +3,21 @@ import axios from 'axios';
 import { fetchLichessResult, GameNotFoundError } from '../../src/fetchers/lichess.js';
 import { RateLimitError } from '../../src/errors/RateLimitError.js';
 
-vi.mock('axios');
+vi.mock('axios', () => ({
+  default: {
+    get: vi.fn(),
+    create: vi.fn(() => ({
+      interceptors: { request: { use: vi.fn() } },
+    })),
+  },
+}));
+vi.mock('../../src/services/health-service.js', () => ({
+  recordProviderFailure: vi.fn(),
+  recordProviderSuccess: vi.fn(),
+}));
+vi.mock('../../src/errors/RateLimitError.js', () => ({
+  RateLimitError: class RateLimitError extends Error {},
+}));
 const mockedAxios = vi.mocked(axios);
 
 const BASE_GAME = {
@@ -41,6 +55,19 @@ describe('fetchLichessResult', () => {
     expect(result.result).toBe('Player2Wins');
   });
 
+  it.each([
+    ['white', 'Player1Wins'],
+    ['black', 'Player2Wins'],
+  ] as const)('maps a resignation to the reported winner (%s)', async (winner, expected) => {
+    mockedAxios.get = vi.fn().mockResolvedValue({
+      status: 200,
+      data: { ...BASE_GAME, status: 'resign', winner },
+    });
+
+    const result = await fetchLichessResult('abc123');
+    expect(result.result).toBe(expected);
+  });
+
   it('returns Draw when no winner on terminal status', async () => {
     mockedAxios.get = vi.fn().mockResolvedValue({
       status: 200,
@@ -58,6 +85,17 @@ describe('fetchLichessResult', () => {
     });
 
     const result = await fetchLichessResult('abc123');
+    expect(result.result).toBeNull();
+  });
+
+  it('distinguishes an aborted game from one still in progress', async () => {
+    mockedAxios.get = vi.fn().mockResolvedValue({
+      status: 200,
+      data: { ...BASE_GAME, status: 'aborted', winner: undefined },
+    });
+
+    const result = await fetchLichessResult('abc123');
+    expect(result.status).toBe('cancelled');
     expect(result.result).toBeNull();
   });
 

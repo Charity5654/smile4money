@@ -9,7 +9,7 @@
 import { fetchLichessResult, GameNotFoundError } from '../fetchers/lichess.js';
 import { fetchChessDotComResult } from '../fetchers/chessdotcom.js';
 import { AmbiguousEvidenceError } from '../fetchers/result.js';
-import { verifyPlayerIdentities, verifyIdentityHash } from './player-identity.js';
+import { orientResultToMatch, verifyPlayerIdentities, verifyIdentityHash } from './player-identity.js';
 import type { PlayerIdentityMap } from './player-identity.js';
 import type { MatchStorePort } from '../store/match-store.js';
 import type { Decision, EvidenceStore } from '../store/evidence-store.js';
@@ -30,9 +30,12 @@ export interface SubmitResultSuccess {
   verified: true;
   matchId: number;
   gameId: string;
+  /** The winner from the match's point of view (player 1 / player 2). */
   result: string | null;
   provider: 'lichess' | 'chessdotcom';
   decisionId?: number;
+  /** Which colour player 1 played; the provider reports results by colour. */
+  player1Color: 'white' | 'black';
   whitePlayer: string;
   blackPlayer: string;
   status: string;
@@ -157,16 +160,28 @@ async function verifyGameResultCore(
     };
   }
 
-  const priorHistory = evidenceStore ? await evidenceStore.history(gameId) : [];
-  const latestDecision = priorHistory[priorHistory.length - 1];
-  if (
-    latestDecision?.state === 'review_required' ||
-    latestDecision?.state === 'operator_decided'
-  ) {
+
+
+  // #2543 — incremental match verification: if this match was already
+  // verified on a previous attempt, skip the redundant platform API call and
+  // return the recorded outcome instead.
+  const alreadyVerified = await store.getVerifiedMatch?.(gameId);
+  if (alreadyVerified) {
+    logger.info(
+      { game_id: gameId, match_id: match.matchId },
+      'oracle_skipping_already_verified_match',
+    );
     return {
-      ok: false,
-      status: 409,
-      error: 'Result is awaiting operator review',
+      ok: true,
+      verified: true,
+      matchId: match.matchId,
+      gameId: alreadyVerified.gameId,
+      result: alreadyVerified.result,
+      provider: alreadyVerified.provider,
+      whitePlayer: alreadyVerified.whitePlayer,
+      blackPlayer: alreadyVerified.blackPlayer,
+      status: alreadyVerified.status,
+      message: 'Game result already verified (skipped redundant verification).',
     };
   }
 
@@ -304,13 +319,40 @@ async function verifyGameResultCore(
     status: apiResult.status,
   };
 
+  // Explicitly verify that outcome classification is correct early. This
+  // catches edge cases like stalemate which must always be classified as Draw.
+  const outcomeClassificationError = validateOutcomeClassification(
+    apiResult.status,
+    apiResult.result,
+  );
+  if (outcomeClassificationError) {
+    const decisionId = await appendDecision(ledger, {
+      matchId: match.matchId,
+      gameId,
+      state: 'review_required',
+      reason: `Outcome classification error: ${outcomeClassificationError}`,
+      provider,
+      evidence: apiResult.evidence,
+      recordedAt: evidence.evaluatedAt,
+    });
+    return {
+      ok: false,
+      status: 409,
+      error: 'Outcome classification error',
+      decisionId,
+      details: outcomeClassificationError,
+    };
+  }
+
   const submissionTime = Date.now();
   const gameEndTime = apiResult.endedAt ? Date.parse(apiResult.endedAt) : NaN;
+  const isCancelled = apiResult.status === 'cancelled';
   if (
-    apiResult.result === null ||
-    apiResult.status !== 'finished' ||
-    !Number.isFinite(gameEndTime) ||
-    submissionTime < gameEndTime
+    !isCancelled &&
+    (apiResult.result === null ||
+      apiResult.status !== 'finished' ||
+      !Number.isFinite(gameEndTime) ||
+      submissionTime < gameEndTime)
   ) {
     const details =
       apiResult.result === null || apiResult.status !== 'finished'
@@ -342,7 +384,7 @@ async function verifyGameResultCore(
   // and timestamps predating match creation are rejected before reaching the
   // chain.
   const matchCreatedAt = match.createdAt ? Date.parse(match.createdAt) : NaN;
-  if (!Number.isFinite(matchCreatedAt)) {
+  if (!isCancelled && !Number.isFinite(matchCreatedAt)) {
     const details = `Match ${match.matchId} does not have a valid creation timestamp.`;
     await ledger?.append({
       matchId: match.matchId,
@@ -360,7 +402,7 @@ async function verifyGameResultCore(
       details,
     };
   }
-  if (gameEndTime <= matchCreatedAt) {
+  if (!isCancelled && gameEndTime <= matchCreatedAt) {
     const details = `Result timestamp ${new Date(gameEndTime).toISOString()} precedes match creation time ${new Date(matchCreatedAt).toISOString()}.`;
     await ledger?.append({
       matchId: match.matchId,
@@ -378,7 +420,7 @@ async function verifyGameResultCore(
       details,
     };
   }
-  if (gameEndTime > submissionTime) {
+  if (!isCancelled && gameEndTime > submissionTime) {
     const details = `Result timestamp ${new Date(gameEndTime).toISOString()} is in the future (current time ${new Date(submissionTime).toISOString()}).`;
     await ledger?.append({
       matchId: match.matchId,
@@ -530,12 +572,29 @@ async function verifyGameResultCore(
       };
     }
     await store.saveSettlementEvidence({ ...evidence, decision: 'verified' });
+    // #2543 — record the verified match so retries skip re-verification.
+    await store.markMatchVerified?.(gameId, {
+      gameId: apiResult.gameId,
+      result: apiResult.result,
+      provider,
+      whitePlayer: apiResult.whitePlayer,
+      blackPlayer: apiResult.blackPlayer,
+      status: apiResult.status,
+    });
   }
   const decisionId = await appendDecision(ledger, {
     matchId: match.matchId,
     gameId,
-    state: apiResult.result === null ? 'in_progress' : 'verified',
-    reason: apiResult.result === null ? 'Game is still in progress' : 'Result verified',
+    state: isCancelled
+      ? 'cancelled'
+      : apiResult.result === null
+        ? 'in_progress'
+        : 'verified',
+    reason: isCancelled
+      ? 'Chess platform reported the game was aborted'
+      : apiResult.result === null
+        ? 'Game is still in progress'
+        : 'Result verified',
     provider,
     evidence: apiResult.evidence,
     recordedAt: evidence.evaluatedAt,
@@ -546,13 +605,43 @@ async function verifyGameResultCore(
     decisionId,
     matchId: match.matchId,
     gameId: apiResult.gameId,
-    result: apiResult.result,
+    // #2517: the provider reports white/black; settle by player 1/player 2.
+    result: orientResultToMatch(apiResult.result, verification.colorsSwapped === true),
     provider,
+    player1Color: verification.colorsSwapped ? 'black' : 'white',
     whitePlayer: apiResult.whitePlayer,
     blackPlayer: apiResult.blackPlayer,
     status: apiResult.status,
     message: 'Game result verified. Players match registered identities.',
   };
+}
+
+/**
+ * Validate that a game's outcome classification is correct, especially for
+ * edge cases like stalemate which must always be classified as Draw.
+ *
+ * Returns null if valid, or an error message if invalid.
+ */
+function validateOutcomeClassification(
+  status: string,
+  result: string | null,
+): string | null {
+  // Stalemate and draw statuses must always result in a Draw outcome
+  if (['draw', 'stalemate'].includes(status.toLowerCase())) {
+    if (result !== 'Draw') {
+      return (
+        `Game status is "${status}" but outcome is "${result}". ` +
+        `Stalemate and draw outcomes must always be classified as "Draw".`
+      );
+    }
+  }
+
+  // If the result is not null, it must be a valid MatchResult value
+  if (result !== null && !['Player1Wins', 'Player2Wins', 'Draw'].includes(result)) {
+    return `Invalid outcome classification: "${result}". Must be one of: Player1Wins, Player2Wins, Draw, or null.`;
+  }
+
+  return null;
 }
 
 /**

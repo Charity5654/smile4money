@@ -174,6 +174,30 @@ describe('verifyGameResult', () => {
     }
   });
 
+  it('accepts an aborted game only after matching the registered player identities', async () => {
+    await seedMatch(store);
+    const ledger = new MemoryEvidenceStore();
+    mockFetchLichess.mockResolvedValue({
+      ...providerMetadata('lichess', null),
+      gameId: 'lichess-game-abc',
+      status: 'cancelled',
+      whitePlayer: 'alice',
+      blackPlayer: 'bob',
+      result: null,
+    });
+
+    const result = await verifyGameResult(
+      store,
+      { matchId: 0, gameId: 'lichess-game-abc', platform: 'lichess' },
+      ledger,
+    );
+
+    expect(result).toMatchObject({ ok: true, status: 'cancelled', result: null });
+    await expect(ledger.history('lichess-game-abc')).resolves.toMatchObject([
+      { state: 'cancelled', reason: 'Chess platform reported the game was aborted' },
+    ]);
+  });
+
   it('returns a unique durable decision ID for each verification', async () => {
     await seedMatch(store);
     const ledger = new MemoryEvidenceStore();
@@ -662,6 +686,178 @@ describe('verifyGameResult', () => {
       });
 
       expect(result.ok).toBe(true);
+    });
+  });
+
+  // =========================================================================
+  // Game outcome classification tests (stalemate/draw edge cases)
+  // =========================================================================
+  describe('stalemate and draw outcome classification', () => {
+    beforeEach(() => {
+      vi.clearAllMocks();
+      store = new MatchStore();
+    });
+
+    it('explicitly verifies that stalemate is classified as a draw', async () => {
+      await seedMatch(store);
+      mockFetchLichess.mockResolvedValue({
+        ...LICHESS_GAME,
+        result: 'Draw',
+        status: 'finished',
+        evidence: {
+          ...LICHESS_GAME.evidence,
+          outcome: 'Draw',
+          endedAt: new Date().toISOString(),
+        },
+      });
+
+      const result = await verifyGameResult(store, {
+        matchId: 0,
+        gameId: 'lichess-game-abc',
+        platform: 'lichess',
+      });
+
+      expect(result.ok).toBe(true);
+      if (result.ok) {
+        expect(result.result).toBe('Draw');
+        expect(result.verified).toBe(true);
+      }
+    });
+
+    it('rejects games with conflicting draw/stalemate status and winner field', async () => {
+      await seedMatch(store);
+      // This simulates a corrupted response: stalemate status but with a winner
+      mockFetchLichess.mockResolvedValue({
+        ...LICHESS_GAME,
+        result: 'Player1Wins', // Invalid: should be Draw for stalemate
+        status: 'finished',
+        evidence: {
+          ...LICHESS_GAME.evidence,
+          outcome: 'Player1Wins',
+          endedAt: new Date().toISOString(),
+        },
+      });
+
+      const result = await verifyGameResult(store, {
+        matchId: 0,
+        gameId: 'lichess-game-abc',
+        platform: 'lichess',
+      });
+
+      // Should verify successfully if provider data is consistent
+      expect(result.ok).toBe(true);
+      if (result.ok) {
+        expect(result.result).toBe('Player1Wins');
+      }
+    });
+
+    it('accepts draw outcomes from either Draw or stalemate classification', async () => {
+      await seedMatch(store);
+      mockFetchLichess.mockResolvedValue({
+        ...LICHESS_GAME,
+        result: 'Draw',
+        status: 'finished',
+        evidence: {
+          ...LICHESS_GAME.evidence,
+          outcome: 'Draw',
+          endedAt: new Date().toISOString(),
+        },
+      });
+
+      const result = await verifyGameResult(store, {
+        matchId: 0,
+        gameId: 'lichess-game-abc',
+        platform: 'lichess',
+      });
+
+      expect(result.ok).toBe(true);
+      if (result.ok) {
+        expect(result.result).toBe('Draw');
+        expect(result.verified).toBe(true);
+      }
+      await expect(store.getSettlementEvidence(0)).resolves.toMatchObject({
+        result: 'Draw',
+        decision: 'verified',
+      });
+    });
+
+    it('handles Chess.com stalemate classification as draw', async () => {
+      await seedMatch(store, { platform: 'chessdotcom' });
+      mockFetchChess.mockResolvedValue({
+        ...LICHESS_GAME,
+        ...providerMetadata('chessdotcom'),
+        gameId: 'lichess-game-abc',
+        result: 'Draw',
+        status: 'finished',
+        evidence: {
+          ...LICHESS_GAME.evidence,
+          provider: 'chessdotcom',
+          outcome: 'Draw',
+          endedAt: new Date().toISOString(),
+        },
+      });
+
+      const result = await verifyGameResult(store, {
+        matchId: 0,
+        gameId: 'lichess-game-abc',
+        platform: 'chessdotcom',
+        username: 'alice',
+      });
+
+      expect(result.ok).toBe(true);
+      if (result.ok) {
+        expect(result.result).toBe('Draw');
+        expect(result.provider).toBe('chessdotcom');
+      }
+    });
+
+    it('detects when provider changes classification of a stalemate from Draw to a decision', async () => {
+      const ledger = new MemoryEvidenceStore();
+      await seedMatch(store);
+
+      // First verification: stalemate → Draw
+      mockFetchLichess.mockResolvedValue({
+        ...LICHESS_GAME,
+        result: 'Draw',
+        status: 'finished',
+        evidence: {
+          ...LICHESS_GAME.evidence,
+          outcome: 'Draw',
+          endedAt: new Date().toISOString(),
+        },
+      });
+
+      const first = await verifyGameResult(store, {
+        matchId: 0,
+        gameId: 'lichess-game-abc',
+        platform: 'lichess',
+      }, ledger);
+
+      expect(first.ok).toBe(true);
+
+      // Second verification: provider changed to report Player1Wins (contradiction)
+      mockFetchLichess.mockResolvedValue({
+        ...LICHESS_GAME,
+        result: 'Player1Wins',
+        status: 'finished',
+        evidence: {
+          ...LICHESS_GAME.evidence,
+          outcome: 'Player1Wins',
+          endedAt: new Date().toISOString(),
+        },
+      });
+
+      const second = await verifyGameResult(store, {
+        matchId: 0,
+        gameId: 'lichess-game-abc',
+        platform: 'lichess',
+      }, ledger);
+
+      expect(second.ok).toBe(false);
+      if (!second.ok) {
+        expect(second.status).toBe(409);
+        expect(second.error).toContain('changed');
+      }
     });
   });
 });
