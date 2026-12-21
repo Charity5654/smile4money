@@ -1,4 +1,9 @@
 import express from 'express';
+import cors from 'cors';
+import healthRouter from './routes/health.js';
+import matchRouter from './routes/matches.js';
+import validateGameRouter from './routes/validate-game.js';
+import feedbackRouter from './routes/feedback.js';
 
 import matchesRouter from './routes/matches';
 import submissionsRouter from './routes/submissions';
@@ -7,17 +12,9 @@ export const app = express();
 
 app.disable('x-powered-by');
 app.use(express.json());
-app.use('/api/matches', matchesRouter);
-app.use('/api/matches', submissionsRouter);
-app.use('/api/submissions', submissionsRouter);
-app.use('/api/export/matches', matchesRouter);
-
-app.get('/health', (_req, res) => {
-  res.status(200).json({ status: 'ok' });
-});
-
-app.use((_req, res) => {
-  res.status(404).json({ error: 'Not found' });
-});
+app.use('/health', healthRouter);
+app.use('/api/matches', matchRouter);
+app.use('/api/validate-game', validateGameRouter);
+app.use('/api/feedback', feedbackRouter);
 
 export default app;
