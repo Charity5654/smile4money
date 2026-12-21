@@ -1,12 +1,3 @@
-Looking at the requirements, I need to understand the current structure. Let me check what's available in the types and errors modules based on usage patterns, then implement the changes.
-
-Since I can only see `lib.rs`, I'll need to add the new error variants and types. The step says to update `get_result`/`has_result` accordingly and add helpers. Let me implement based on reasonable assumptions about the existing `types.rs` and `errors.rs` structure.
-
-Given the constraints (I can only return `lib.rs`), I'll define new types/errors inline where needed, or reference them assuming they'll be added. Since the task focuses on `lib.rs`, I'll add the necessary types and error variants directly in this file to be self-contained, while preserving existing imports.
-
-Let me write the complete file:
-
-```rust
 //! # Oracle Contract
 //!
 //! This module implements the on-chain oracle contract for the Smile4Money chess-escrow
@@ -70,7 +61,7 @@ use errors::Error;
 use soroban_sdk::{
     contract, contractimpl, symbol_short, token, Address, Bytes, BytesN, Env, String, Symbol, Vec,
 };
-use types::{DataKey, InstanceState, MatchResult, ResultEntry};
+use types::{DataKey, InstanceState, MatchResult, ResultCandidate, ResultEntry};
 
 /// Domain-separation tag mixed into every signed result message so that a signature
 /// produced for this contract can never be replayed against another protocol.
@@ -137,8 +128,6 @@ fn verify_proof(
     let expected = env.crypto().sha256(&keyed);
     expected.to_array() == proof.to_array()
 }
-=======
-
 /// Validate that every byte of `game_id` belongs to the set `[A-Za-z0-9_-]`.
 ///
 /// This enforces printable ASCII and prevents null bytes, control characters,
@@ -216,10 +205,92 @@ impl OracleContract {
         );
         env.storage()
             .instance()
+            .set(&DataKey::OraclePool, &Vec::from_array(&env, [admin.clone()]));
+        env.storage().instance().set(&DataKey::OracleQuorum, &1u32);
+        env.storage()
+            .instance()
+            .set(&DataKey::OracleSetVersion, &0u32);
+        env.storage()
+            .instance()
             .extend_ttl(MATCH_TTL_LEDGERS, MATCH_TTL_LEDGERS);
         env.events()
             .publish((Symbol::new(&env, "oracle"), symbol_short!("init")), admin);
         Ok(())
+    }
+
+    /// Configure the independent oracle pool and the number of matching votes
+    /// required before a result becomes visible.
+    pub fn configure_oracle_pool(
+        env: Env,
+        oracles: Vec<Address>,
+        quorum: u32,
+    ) -> Result<(), Error> {
+        let state: InstanceState = env
+            .storage()
+            .instance()
+            .get(&DataKey::InstanceState)
+            .ok_or(Error::Unauthorized)?;
+        state.admin.require_auth();
+
+        if oracles.len() == 0 || oracles.len() > MAX_ORACLE_POOL_SIZE {
+            return Err(Error::InvalidOraclePool);
+        }
+        if quorum == 0 || quorum > oracles.len() {
+            return Err(Error::InvalidQuorum);
+        }
+        for i in 0..oracles.len() {
+            let oracle = oracles.get(i).ok_or(Error::InvalidOraclePool)?;
+            for j in 0..i {
+                if oracles.get(j).as_ref() == Some(&oracle) {
+                    return Err(Error::InvalidOraclePool);
+                }
+            }
+        }
+
+        let version: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::OracleSetVersion)
+            .unwrap_or(0);
+        let next_version = version.checked_add(1).ok_or(Error::InvalidOraclePool)?;
+
+        env.storage()
+            .instance()
+            .set(&DataKey::OraclePool, &oracles);
+        env.storage()
+            .instance()
+            .set(&DataKey::OracleQuorum, &quorum);
+        env.storage()
+            .instance()
+            .set(&DataKey::OracleSetVersion, &next_version);
+        env.storage().instance().remove(&DataKey::PrimaryOracle);
+        env.storage().instance().remove(&DataKey::FallbackOracles);
+        env.storage()
+            .instance()
+            .extend_ttl(MATCH_TTL_LEDGERS, MATCH_TTL_LEDGERS);
+        bump_initialized_ttl(&env);
+
+        env.events().publish(
+            (Symbol::new(&env, "oracle"), symbol_short!("pool_set")),
+            (oracles, quorum, next_version),
+        );
+        Ok(())
+    }
+
+    /// Return the configured oracle pool.
+    pub fn get_oracle_pool(env: Env) -> Vec<Address> {
+        env.storage()
+            .instance()
+            .get(&DataKey::OraclePool)
+            .unwrap_or_else(|| Vec::new(&env))
+    }
+
+    /// Return the configured number of matching oracle votes required.
+    pub fn get_oracle_quorum(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::OracleQuorum)
+            .unwrap_or(1)
     }
 
     /// Record the creation timestamp for a match.
@@ -285,16 +356,15 @@ impl OracleContract {
 
     /// Submit a verified chess game result on-chain.
     ///
-    /// Called by the off-chain oracle service (`admin`) once the game outcome has been
-    /// confirmed via the chess platform API. The result is stored immutably in persistent
-    /// storage; any attempt to submit a second result for the same `match_id` is rejected.
+    /// Each configured oracle submits one independently authorized vote. The result is
+    /// stored only when matching votes meet the configured quorum.
     ///
     /// On the escrow contract side, this triggers the `PendingResult` dispute window before
     /// payout is executed.
     ///
     /// # Arguments
     ///
-    /// * `caller`    — The address invoking the submission. Must equal the registered admin.
+    /// * `caller`    — The configured oracle address authorizing this vote.
     /// * `match_id`  — The escrow match ID this result belongs to.
     /// * `game_id`   — The platform-specific game identifier (e.g. Lichess game ID). Must be
     ///   non-empty, at most 64 bytes, and contain only `[A-Za-z0-9_-]` characters.
@@ -306,7 +376,7 @@ impl OracleContract {
     ///
     /// # Errors
     ///
-    /// * [`Error::Unauthorized`]           — Caller is not the registered admin.
+    /// * [`Error::Unauthorized`]           — Caller is not in the configured oracle pool.
     /// * [`Error::InvalidGameId`]          — `game_id` is empty, exceeds 64 bytes, or contains
     ///   characters outside `[A-Za-z0-9_-]`.
     /// * [`Error::MatchAlreadyCompleted`]  — The match has already been completed.
@@ -322,20 +392,8 @@ impl OracleContract {
         nonce: u64,
         timestamp: u64,
     ) -> Result<(), Error> {
-        // Keep admin and result_count in one instance entry so this hot path loads both
-        // values with one storage read instead of reading each key independently.
-        let mut instance_state: InstanceState = env
-            .storage()
-            .instance()
-            .get(&DataKey::InstanceState)
-            .ok_or(Error::Unauthorized)?;
-        let admin = instance_state.admin.clone();
-
-        // (#2092) Verify the caller is the registered oracle/admin before accepting.
-        if caller != admin {
-            return Err(Error::Unauthorized);
-        }
         caller.require_auth();
+        Self::require_authorized_oracle(&env, &caller)?;
 
         let game_id_len = game_id.len();
         if game_id_len == 0 || game_id_len > MAX_GAME_ID_LEN {
@@ -352,101 +410,7 @@ impl OracleContract {
             return Err(Error::InvalidGameId);
         }
 
-        // (#2094) Once a match is Completed, no new results may override the outcome.
-        if env
-            .storage()
-            .persistent()
-            .has(&DataKey::MatchCompleted(match_id))
-        {
-            // Log the override attempt for auditability.
-            env.events().publish(
-                (Symbol::new(&env, "oracle"), symbol_short!("override")),
-                (match_id, caller.clone(), game_id.clone(), result.clone()),
-            );
-            return Err(Error::MatchAlreadyCompleted);
-        }
-
-        // Reject duplicate submissions for the same match.
-        if env.storage().persistent().has(&DataKey::Result(match_id)) {
-            return Err(Error::AlreadySubmitted);
-        }
-
-        // (#2091) Replay protection: reject a nonce that has already been used for
-        // this match. The nonce is only persisted as used after all checks pass.
-        if env
-            .storage()
-            .persistent()
-            .has(&DataKey::NonceUsed(match_id, nonce))
-        {
-            return Err(Error::ReplayDetected);
-        }
-
-        // (#2093) Timestamp validation: must be strictly after match creation and
-        // no later than the current ledger timestamp.
-        let created_at: u64 = env
-            .storage()
-            .persistent()
-            .get(&DataKey::MatchCreatedAt(match_id))
-            .ok_or(Error::InvalidTimestamp)?;
-        let now = env.ledger().timestamp();
-        if timestamp <= created_at || timestamp > now {
-            return Err(Error::InvalidTimestamp);
-        }
-
-        let ledger_seq = env.ledger().sequence();
-        // SAFETY: Soroban's single-execution model prevents re-entrancy; no cross-contract
-        // calls are made here, so the state written below cannot be observed by a
-        // re-entrant caller before this function returns.
-        env.storage().persistent().set(
-            &DataKey::Result(match_id),
-            &ResultEntry {
-                game_id: game_id.clone(),
-                result: result.clone(),
-                submitted_ledger: ledger_seq,
-                submitted_by: admin.clone(),
-            },
-        );
-        env.storage().persistent().extend_ttl(
-            &DataKey::Result(match_id),
-            MATCH_TTL_LEDGERS,
-            MATCH_TTL_LEDGERS,
-        );
-
-        // Persist the nonce as used only after all checks pass.
-        env.storage()
-            .persistent()
-            .set(&DataKey::NonceUsed(match_id, nonce), &true);
-        env.storage().persistent().extend_ttl(
-            &DataKey::NonceUsed(match_id, nonce),
-            MATCH_TTL_LEDGERS,
-            MATCH_TTL_LEDGERS,
-        );
-
-        // (#2094) Mark the match Completed so the result is immutable.
-        env.storage()
-            .persistent()
-            .set(&DataKey::MatchCompleted(match_id), &true);
-        env.storage().persistent().extend_ttl(
-            &DataKey::MatchCompleted(match_id),
-            MATCH_TTL_LEDGERS,
-            MATCH_TTL_LEDGERS,
-        );
-
-        bump_initialized_ttl(&env);
-
-        // Increment the result count so callers can construct efficient page ranges
-        // without scanning sparse ID spaces.
-        instance_state.result_count += 1;
-        env.storage()
-            .instance()
-            .set(&DataKey::InstanceState, &instance_state);
-
-        env.events().publish(
-            (Symbol::new(&env, "oracle"), symbol_short!("result")),
-            (match_id, game_id, result),
-        );
-
-        Ok(())
+        Self::record_result_vote(&env, &caller, match_id, game_id, result, nonce, timestamp)
     }
 
     /// Submit a game result together with a cryptographic proof from the chess provider.
@@ -503,38 +467,15 @@ impl OracleContract {
             return Err(Error::InvalidProof);
         }
 
-        let mut instance_state: InstanceState = env
-            .storage()
-            .instance()
-            .get(&DataKey::InstanceState)
-            .ok_or(Error::Unauthorized)?;
-
-        let ledger_seq = env.ledger().sequence();
-        env.storage().persistent().set(
-            &DataKey::Result(match_id),
-            &ResultEntry {
-                game_id: game_id.clone(),
-                result: result.clone(),
-                submitted_ledger: ledger_seq,
-                submitted_by: caller.clone(),
-            },
-        );
-        env.storage().persistent().extend_ttl(
-            &DataKey::Result(match_id),
-            MATCH_TTL_LEDGERS,
-            MATCH_TTL_LEDGERS,
-        );
-        bump_initialized_ttl(&env);
-
-        instance_state.result_count += 1;
-        env.storage()
-            .instance()
-            .set(&DataKey::InstanceState, &instance_state);
-
-        env.events().publish(
-            (Symbol::new(&env, "oracle"), symbol_short!("result")),
-            (match_id, game_id, result),
-        );
+        Self::record_result_vote(
+            &env,
+            &caller,
+            match_id,
+            game_id,
+            result,
+            u64::from(env.ledger().sequence()),
+            env.ledger().timestamp(),
+        )?;
         env.events().publish(
             (Symbol::new(&env, "oracle"), symbol_short!("res_proof")),
             (match_id, caller),
@@ -596,6 +537,7 @@ impl OracleContract {
         env.storage()
             .instance()
             .set(&DataKey::PrimaryOracle, &oracle);
+        Self::refresh_legacy_oracle_pool(&env)?;
         env.storage()
             .instance()
             .extend_ttl(MATCH_TTL_LEDGERS, MATCH_TTL_LEDGERS);
@@ -640,6 +582,7 @@ impl OracleContract {
                 .instance()
                 .set(&DataKey::FallbackOracles, &fallbacks);
         }
+        Self::refresh_legacy_oracle_pool(&env)?;
         env.storage()
             .instance()
             .extend_ttl(MATCH_TTL_LEDGERS, MATCH_TTL_LEDGERS);
@@ -680,6 +623,7 @@ impl OracleContract {
         env.storage()
             .instance()
             .set(&DataKey::FallbackOracles, &updated);
+        Self::refresh_legacy_oracle_pool(&env)?;
         env.storage()
             .instance()
             .extend_ttl(MATCH_TTL_LEDGERS, MATCH_TTL_LEDGERS);
@@ -700,30 +644,206 @@ impl OracleContract {
             .unwrap_or_else(|| Vec::new(&env))
     }
 
-    /// Internal helper: return `Ok(())` if `caller` is the primary oracle or a fallback
-    /// oracle, otherwise [`Error::Unauthorized`].
+    /// Internal helper: return `Ok(())` only for an address in the configured pool.
     fn require_authorized_oracle(env: &Env, caller: &Address) -> Result<(), Error> {
-        if let Some(primary) = env
+        let oracles: Vec<Address> = env
             .storage()
             .instance()
-            .get::<DataKey, Address>(&DataKey::PrimaryOracle)
-        {
-            if &primary == caller {
-                return Ok(());
-            }
+            .get(&DataKey::OraclePool)
+            .unwrap_or_else(|| Vec::new(env));
+        if oracles.contains(caller) {
+            return Ok(());
         }
+        Err(Error::Unauthorized)
+    }
+
+    fn refresh_legacy_oracle_pool(env: &Env) -> Result<(), Error> {
+        let state: InstanceState = env
+            .storage()
+            .instance()
+            .get(&DataKey::InstanceState)
+            .ok_or(Error::Unauthorized)?;
+        let primary: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PrimaryOracle)
+            .unwrap_or(state.admin);
         let fallbacks: Vec<Address> = env
             .storage()
             .instance()
             .get(&DataKey::FallbackOracles)
             .unwrap_or_else(|| Vec::new(env));
-        if fallbacks.contains(caller) {
-            return Ok(());
+        let mut oracles = Vec::new(env);
+        oracles.push_back(primary.clone());
+        for fallback in fallbacks.iter() {
+            if !oracles.contains(&fallback) {
+                if oracles.len() >= MAX_ORACLE_POOL_SIZE {
+                    return Err(Error::InvalidOraclePool);
+                }
+                oracles.push_back(fallback);
+            }
         }
-        Err(Error::Unauthorized)
-    }
-=======
 
+        let version: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::OracleSetVersion)
+            .unwrap_or(0);
+        let next_version = version.checked_add(1).ok_or(Error::InvalidOraclePool)?;
+        env.storage().instance().set(&DataKey::OraclePool, &oracles);
+        env.storage().instance().set(&DataKey::OracleQuorum, &1u32);
+        env.storage()
+            .instance()
+            .set(&DataKey::OracleSetVersion, &next_version);
+        Ok(())
+    }
+
+    fn record_result_vote(
+        env: &Env,
+        caller: &Address,
+        match_id: u64,
+        game_id: String,
+        result: MatchResult,
+        nonce: u64,
+        timestamp: u64,
+    ) -> Result<(), Error> {
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::MatchCompleted(match_id))
+        {
+            return Err(Error::MatchAlreadyCompleted);
+        }
+        if env.storage().persistent().has(&DataKey::Result(match_id)) {
+            return Err(Error::AlreadySubmitted);
+        }
+
+        let created_at: u64 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::MatchCreatedAt(match_id))
+            .ok_or(Error::InvalidTimestamp)?;
+        let now = env.ledger().timestamp();
+        if timestamp <= created_at || timestamp > now {
+            return Err(Error::InvalidTimestamp);
+        }
+
+        let version: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::OracleSetVersion)
+            .unwrap_or(0);
+        let quorum: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::OracleQuorum)
+            .unwrap_or(1);
+        let vote_key = DataKey::OracleVote(match_id, version, caller.clone());
+        if env.storage().persistent().has(&vote_key) {
+            return Err(Error::OracleAlreadyVoted);
+        }
+        let nonce_key = DataKey::NonceUsed(match_id, caller.clone(), nonce);
+        if env.storage().persistent().has(&nonce_key) {
+            return Err(Error::ReplayDetected);
+        }
+
+        let candidate_key = DataKey::PendingResult(match_id, version);
+        let candidates: Vec<ResultCandidate> = env
+            .storage()
+            .persistent()
+            .get(&candidate_key)
+            .unwrap_or_else(|| Vec::new(env));
+        let mut updated_candidates = Vec::new(env);
+        let mut candidate_vote_count = 0;
+        let mut matching_candidate_found = false;
+        for mut candidate in candidates.iter() {
+            if candidate.game_id == game_id && candidate.result == result {
+                candidate.vote_count = candidate
+                    .vote_count
+                    .checked_add(1)
+                    .ok_or(Error::InvalidOraclePool)?;
+                candidate_vote_count = candidate.vote_count;
+                matching_candidate_found = true;
+            }
+            updated_candidates.push_back(candidate);
+        }
+        if !matching_candidate_found {
+            candidate_vote_count = 1;
+            updated_candidates.push_back(ResultCandidate {
+                game_id: game_id.clone(),
+                result: result.clone(),
+                vote_count: candidate_vote_count,
+            });
+        }
+        env.storage()
+            .persistent()
+            .set(&candidate_key, &updated_candidates);
+        env.storage().persistent().extend_ttl(
+            &candidate_key,
+            MATCH_TTL_LEDGERS,
+            MATCH_TTL_LEDGERS,
+        );
+
+        env.storage().persistent().set(&vote_key, &true);
+        env.storage().persistent().extend_ttl(
+            &vote_key,
+            MATCH_TTL_LEDGERS,
+            MATCH_TTL_LEDGERS,
+        );
+        env.storage().persistent().set(&nonce_key, &true);
+        env.storage().persistent().extend_ttl(
+            &nonce_key,
+            MATCH_TTL_LEDGERS,
+            MATCH_TTL_LEDGERS,
+        );
+        bump_initialized_ttl(env);
+
+        env.events().publish(
+            (Symbol::new(env, "oracle"), symbol_short!("vote")),
+            (match_id, caller.clone(), candidate_vote_count, quorum),
+        );
+
+        if candidate_vote_count >= quorum {
+            let mut state: InstanceState = env
+                .storage()
+                .instance()
+                .get(&DataKey::InstanceState)
+                .ok_or(Error::Unauthorized)?;
+            env.storage().persistent().set(
+                &DataKey::Result(match_id),
+                &ResultEntry {
+                    game_id: game_id.clone(),
+                    result: result.clone(),
+                    submitted_ledger: env.ledger().sequence(),
+                    nonce,
+                    submitted_at: timestamp,
+                    submitted_by: caller.clone(),
+                },
+            );
+            env.storage().persistent().extend_ttl(
+                &DataKey::Result(match_id),
+                MATCH_TTL_LEDGERS,
+                MATCH_TTL_LEDGERS,
+            );
+            env.storage()
+                .persistent()
+                .set(&DataKey::MatchCompleted(match_id), &true);
+            env.storage().persistent().extend_ttl(
+                &DataKey::MatchCompleted(match_id),
+                MATCH_TTL_LEDGERS,
+                MATCH_TTL_LEDGERS,
+            );
+            state.result_count += 1;
+            env.storage()
+                .instance()
+                .set(&DataKey::InstanceState, &state);
+            env.events().publish(
+                (Symbol::new(env, "oracle"), symbol_short!("result")),
+                (match_id, game_id, result),
+            );
+        }
+        Ok(())
+    }
     /// Retrieve the stored result for a match.
     ///
     /// Returns the full [`ResultEntry`] (game_id + result) for the given `match_id`.
@@ -1211,6 +1331,122 @@ mod tests {
     }
 
     #[test]
+    fn result_is_visible_only_after_configured_quorum_matches() {
+        let (env, contract_id, admin) = setup();
+        let client = OracleContractClient::new(&env, &contract_id);
+        let second = Address::generate(&env);
+        let third = Address::generate(&env);
+        let pool = Vec::from_array(&env, [admin.clone(), second.clone(), third]);
+        client.configure_oracle_pool(&pool, &2u32);
+        register_match(&env, &contract_id, 7);
+
+        client.submit_result(
+            &admin,
+            &7,
+            &String::from_str(&env, "game7"),
+            &MatchResult::Player2Wins,
+            &1,
+            &2_000,
+        );
+        assert!(!client.has_result(&7));
+        assert_eq!(
+            client.try_get_result(&7),
+            Err(Ok(Error::ResultNotFound)),
+        );
+
+        client.submit_result(
+            &second,
+            &7,
+            &String::from_str(&env, "game7"),
+            &MatchResult::Player2Wins,
+            &2,
+            &2_001,
+        );
+        assert!(client.has_result(&7));
+        assert_eq!(client.get_result(&7).result, MatchResult::Player2Wins);
+    }
+
+    #[test]
+    fn counts_votes_by_candidate_without_locking_on_a_dissenting_vote() {
+        let (env, contract_id, admin) = setup();
+        let client = OracleContractClient::new(&env, &contract_id);
+        let second = Address::generate(&env);
+        let third = Address::generate(&env);
+        let pool = Vec::from_array(&env, [admin.clone(), second.clone(), third.clone()]);
+        client.configure_oracle_pool(&pool, &2u32);
+        register_match(&env, &contract_id, 8);
+
+        client.submit_result(
+            &admin,
+            &8,
+            &String::from_str(&env, "game8"),
+            &MatchResult::Player1Wins,
+            &1,
+            &2_000,
+        );
+        assert_eq!(
+            client.try_submit_result(
+                &admin,
+                &8,
+                &String::from_str(&env, "game8"),
+                &MatchResult::Player1Wins,
+                &2,
+                &2_001,
+            ),
+            Err(Ok(Error::OracleAlreadyVoted)),
+        );
+        client.submit_result(
+            &second,
+            &8,
+            &String::from_str(&env, "game8"),
+            &MatchResult::Player2Wins,
+            &3,
+            &2_001,
+        );
+        assert!(!client.has_result(&8));
+
+        client.submit_result(
+            &third,
+            &8,
+            &String::from_str(&env, "game8"),
+            &MatchResult::Player2Wins,
+            &4,
+            &2_002,
+        );
+        assert!(client.has_result(&8));
+        assert_eq!(client.get_result(&8).result, MatchResult::Player2Wins);
+    }
+
+    #[test]
+    fn oracle_pool_requires_unique_members_and_valid_quorum() {
+        let (env, contract_id, admin) = setup();
+        let client = OracleContractClient::new(&env, &contract_id);
+        let second = Address::generate(&env);
+
+        assert_eq!(
+            client.try_configure_oracle_pool(
+                &Vec::from_array(&env, [admin.clone(), admin.clone()]),
+                &1u32,
+            ),
+            Err(Ok(Error::InvalidOraclePool)),
+        );
+        assert_eq!(
+            client.try_configure_oracle_pool(
+                &Vec::from_array(&env, [admin.clone(), second.clone()]),
+                &0u32,
+            ),
+            Err(Ok(Error::InvalidQuorum)),
+        );
+        assert_eq!(
+            client.try_configure_oracle_pool(
+                &Vec::from_array(&env, [admin, second]),
+                &3u32,
+            ),
+            Err(Ok(Error::InvalidQuorum)),
+        );
+    }
+
+    #[test]
     fn test_double_initialize_fails() {
         let env = Env::default();
         env.mock_all_auths();
@@ -1246,3 +1482,5 @@ mod tests {
                 .admin
         });
         assert_eq!(admin_after_retry, admin);
+    }
+}

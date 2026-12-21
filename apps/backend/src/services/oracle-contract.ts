@@ -1,5 +1,6 @@
 import {
   Account,
+  Address,
   BASE_FEE,
   Contract,
   Keypair,
@@ -12,6 +13,7 @@ import {
 } from "@stellar/stellar-sdk";
 import type { OracleSubmission } from "./oracle-submit.js";
 import { oracleMetrics, type OracleOperation } from "./oracle-metrics.js";
+import { logRejectedTransition } from "./state-transition-log.js";
 
 /** Cryptographic proof accompanying a result submission. */
 export interface OracleResultProof {
@@ -26,9 +28,12 @@ export type OracleContractErrorCode =
   | "Unauthorized"
   | "ReplayDetected"
   | "InvalidTimestamp"
-  | "MatchAlreadyCompleted";
+  | "MatchAlreadyCompleted"
+  | "OracleAlreadyVoted";
 
 export class OracleContractError extends Error {
+  readonly retryable = false;
+
   constructor(
     public readonly code: OracleContractErrorCode,
     message: string,
@@ -105,11 +110,16 @@ export class OracleContractTransport {
       throw new Error("Invalid oracle submission");
     }
     if (
-      !Number.isSafeInteger(submission.nonce) ||
-      submission.nonce < 0 ||
+      !/^(0|[1-9]\d*)$/.test(submission.nonce) ||
+      submission.nonce.length > 20 ||
+      BigInt(submission.nonce) > 18_446_744_073_709_551_615n ||
       !Number.isSafeInteger(submission.timestamp) ||
       submission.timestamp <= 0
     ) {
+      throw new Error("Invalid oracle submission");
+    }
+    const timestampSeconds = BigInt(Math.floor(submission.timestamp / 1000));
+    if (timestampSeconds <= 0n) {
       throw new Error("Invalid oracle submission");
     }
     // Fail fast: only the registered oracle may submit results.
@@ -130,11 +140,12 @@ export class OracleContractTransport {
       .addOperation(
         new Contract(this.contractId).call(
           "submit_result",
+          new Address(signer.publicKey()).toScVal(),
           nativeToScVal(BigInt(submission.matchId), { type: "u64" }),
           nativeToScVal(submission.gameId, { type: "string" }),
           xdr.ScVal.scvVec([xdr.ScVal.scvSymbol(submission.result)]),
           nativeToScVal(BigInt(submission.nonce), { type: "u64" }),
-          nativeToScVal(BigInt(submission.timestamp), { type: "u64" }),
+          nativeToScVal(timestampSeconds, { type: "u64" }),
         ),
       )
       .setTimeout(60)
@@ -148,7 +159,7 @@ export class OracleContractTransport {
       const result = await this.server.getTransaction(sent.hash);
       if (result.status === rpc.Api.GetTransactionStatus.SUCCESS) return;
       if (result.status === rpc.Api.GetTransactionStatus.FAILED)
-        throw classifyContractFailure(result);
+        throw classifyContractFailure(result, submission, sent.hash);
       await this.wait(1000);
     }
     throw new Error("Oracle transaction confirmation pending");
@@ -158,8 +169,19 @@ export class OracleContractTransport {
 /** Map a failed transaction's result codes to a distinct, non-retryable error. */
 function classifyContractFailure(
   result: rpc.Api.GetFailedTransactionResponse,
+  submission?: OracleSubmission,
+  txHash?: string,
 ): Error {
   const codes = extractContractErrorCodes(result);
+  // #2524: say why the contract refused the state change.
+  logRejectedTransition({
+    operation: "submit_result",
+    matchId: submission?.matchId,
+    gameId: submission?.gameId,
+    errorCodes: codes,
+    toState: "Completed",
+    txHash,
+  });
   if (codes.includes("ReplayDetected"))
     return new OracleContractError(
       "ReplayDetected",
@@ -178,7 +200,12 @@ function classifyContractFailure(
   if (codes.includes("Unauthorized"))
     return new OracleContractError(
       "Unauthorized",
-      "Oracle submission is not authorized",
+      "Unauthorized: oracle submission is not authorized",
+    );
+  if (codes.includes("OracleAlreadyVoted"))
+    return new OracleContractError(
+      "OracleAlreadyVoted",
+      "Oracle has already voted for this match",
     );
   return new Error("Oracle transaction failed");
 }

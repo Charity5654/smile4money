@@ -92,7 +92,7 @@ describe('compatibility check', () => {
     head.components.schemas.Match.properties.createdAt = { type: 'string' };
     head.components.schemas.CreateMatchRequest.properties.note = { type: 'string' };
     head.components.schemas.ErrorCode.enum.push('FORBIDDEN');
-    head.paths['/api/matches'].get = { responses: { '200': { description: 'list' } } };
+    head.paths['/api/matches'].get.responses['202'] = { description: 'accepted' };
     expect(findBreakingChanges(spec, head)).toEqual([]);
   });
 

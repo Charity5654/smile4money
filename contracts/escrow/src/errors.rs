@@ -46,7 +46,9 @@ pub use smile4money_common::SharedError;
 /// | 27   | InvalidAddress        |         | a player address is invalid (zero address / burn address) |
 /// | 28   | DisputeWindowExpired  |         | override_result called after the dispute window expired |
 /// | 35   | TimeoutNotReached     |         | active match timeout has not elapsed yet          |
-/// | 51   | MatchLocked           |         | a concurrent state transition holds the match lock |
+/// | 51   | InvalidSchedule       |         | scheduled maintenance window timestamps are invalid (end <= start or start in the past) |
+/// | 52   | MaintenanceAlreadyScheduled |   | a maintenance window is already scheduled; cancel it first |
+/// | 53   | NoMaintenanceScheduled |        | no maintenance window is currently scheduled         |
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -237,8 +239,18 @@ pub enum Error {
     /// [E050] `retry_payout` was called for a match whose payout hasn't failed.
     NoFailedPayout = 50,
 
-    /// [E051] A concurrent state transition already holds this match's write lock.
-    MatchLocked = 51,
+    /// [E051] `schedule_maintenance` was given an invalid window: the end
+    /// timestamp must be strictly after the start timestamp, and the start
+    /// timestamp must not be in the past (#2544).
+    InvalidSchedule = 51,
+
+    /// [E052] `schedule_maintenance` was called while a maintenance window is
+    /// already scheduled. Cancel the existing window first (#2544).
+    MaintenanceAlreadyScheduled = 52,
+
+    /// [E053] `cancel_maintenance` was called when no maintenance window is
+    /// scheduled (#2544).
+    NoMaintenanceScheduled = 53,
 }
 
 /// Convert a [`SharedError`] into an escrow [`Error`].

@@ -10,14 +10,19 @@
 
 This document defines the infrastructure scope for smile4money: a trustless chess wagering platform built on Stellar Soroban smart contracts. Infrastructure here covers everything outside the smart contract logic itself — CI/CD pipelines, deployment tooling, environment management, secrets handling, security scanning, and observability.
 
-The scope is intentionally narrow for v1. The platform has no traditional backend servers or databases; the on-chain contracts and the off-chain Oracle service are the only runtime components. Infrastructure work therefore focuses on:
+The infrastructure scope includes the backend Oracle service and its SQLite data, the frontend
+delivery path, on-chain contract deployments, and the CI/CD and access controls needed to operate
+them. Infrastructure work therefore focuses on:
 
 - Reliable, repeatable contract builds and deployments
 - Automated quality gates on every code change
 - Safe management of deployer keys and API credentials
 - Visibility into deployed contract state and Oracle health
+- Recovery of runtime services and protected data after an infrastructure failure
 
-Out of scope for this document: frontend hosting, Oracle service runtime infrastructure (covered in `docs/oracle.md`), and smart contract logic.
+Detailed day-to-day operation of the Oracle service and smart contract logic remain out of scope.
+Full-service recovery coordination, including the frontend and Oracle runtime, is in
+[disaster-recovery.md](disaster-recovery.md).
 
 ---
 
@@ -142,6 +147,7 @@ Before any mainnet deployment:
 - **Live restore:** restoring the queue database while the worker runs is in [live-restore.md](live-restore.md).
 - **Status page:** the public `GET /status` endpoint, its components and the incident update procedure are in [status-page.md](status-page.md).
 - **API contract:** the OpenAPI contract, versioning and deprecation rules, and the CI breaking-change check are in [api-compatibility.md](api-compatibility.md).
+- **Disaster recovery:** recovery objectives, full-service recovery steps, prerequisites and the quarterly/annual exercise schedule are in [disaster-recovery.md](disaster-recovery.md).
 
 ## 5. Security Scanning
 
@@ -241,7 +247,23 @@ Progress is tracked per interval (entries processed in each interval). Stall det
 
 - An alert is sent to the on-call channel.
 - The stall is logged with the interval details for later diagnosis.
-Monitoring and alerting are partially in place. The backend now runs a periodic SQLite integrity check, tracks its schema version through the migration framework, and has a documented disaster-recovery runbook with a quarterly recovery drill. Contract event indexing, Oracle uptime monitoring and post-deploy smoke tests remain outstanding and must be addressed before mainnet launch.
+Monitoring and alerting are partially in place. The repository has SQLite integrity-check and
+schema-migration helpers, plus a documented disaster-recovery plan. Production backup scheduling,
+off-host copies and recovery drills are not evidenced as operational; close the prerequisites in
+[disaster-recovery.md](disaster-recovery.md#7-prerequisites-and-known-gaps) before claiming the
+RPO or RTO is met. Contract event indexing, Oracle uptime monitoring and post-deploy smoke tests
+remain outstanding and must be addressed before mainnet launch.
+
+### Escrow pause alert
+
+When an escrow contract is configured, the backend checks its read-only
+`is_paused` state every 15 seconds. A transition into `Paused` emits the
+error-level structured log event `contract_paused_alert`, including the prior
+and current state, so the existing log alerting pipeline can notify the team.
+The alert is emitted once per pause transition; unpausing logs
+`contract_unpaused`. If the service starts while the contract is already
+paused, it alerts on that first observation. RPC read failures are logged and
+retried without changing the last known state.
 
 ### Database integrity checks (#2202)
 
@@ -258,7 +280,7 @@ Monitoring and alerting are partially in place. The backend now runs a periodic 
 
 ### Disaster recovery (#2205)
 
-- Recovery procedures are documented in the runbook (see [live-restore.md](live-restore.md) and [storage-capacity.md](storage-capacity.md) for related restore and capacity guidance).
+- Database and full-service recovery procedures are documented in [disaster-recovery.md](disaster-recovery.md), with related guidance in [live-restore.md](live-restore.md) and [storage-capacity.md](storage-capacity.md).
 - **Recovery time objective (RTO):** 30 minutes.
 - Recovery is tested quarterly via a documented drill; drill outcomes and any runbook corrections are recorded.
 
@@ -267,6 +289,34 @@ Monitoring and alerting are partially in place. The backend now runs a periodic 
 - **Contract event indexing:** Set up a Stellar Horizon or custom event listener to index `match.created`, `match.completed`, `match.cancelled`, and `oracle.result` events. These events are already emitted by the contracts.
 - **Oracle health check:** The Oracle service should expose a `/health` endpoint. A simple uptime monitor (e.g., GitHub Actions scheduled ping, or an external service) should alert if the Oracle goes down.
 - **Deployment verification:** After each deploy, run a smoke test that calls `get_match` on a known match ID (or creates a test match) to confirm the deployed contract is responsive.
+
+---
+
+## 8.1 API DDoS Protection
+
+The backend is not an edge DDoS mitigation service. Every internet-facing
+deployment must place Cloudflare or AWS Shield/AWS WAF in front of the origin
+and must configure:
+
+- DDoS protection and an origin allowlist or Cloudflare Tunnel.
+- A web application firewall that blocks malformed requests and known bad
+  bot patterns.
+- Managed rate rules at the edge for `POST /api/*` and especially
+  `/api/validate-game`.
+- TLS, DNS, and origin certificates managed outside the application host.
+- `TRUST_PROXY` set only to the actual proxy hop configuration. Do not set
+  `TRUST_PROXY=true` when the origin is reachable directly.
+
+As a defense in depth, the backend also applies a configurable global
+per-client rate limit and limits JSON request bodies. Configure it with
+`API_RATE_LIMIT_CAPACITY`, `API_RATE_LIMIT_PERIOD_MS`,
+`API_RATE_LIMIT_REFILL`, and `API_JSON_BODY_LIMIT`. These application limits
+do not prevent volumetric network attacks; they only reduce excess traffic
+that reaches application processes.
+
+After deployment, verify protection by reviewing Cloudflare or AWS WAF metrics
+and confirming that the origin rejects direct access when the edge proxy
+requires an allowlist.
 
 ---
 
@@ -309,7 +359,7 @@ These items are not yet implemented and represent the next infrastructure work t
 | Medium | Contract event indexer | Index on-chain events for frontend and monitoring use |
 | Medium | Oracle health monitoring | Uptime check with alerting |
 | Medium | `audit.toml` baseline | Document any intentional advisory ignores |
-| Medium | Recovery drill schedule | Automate the quarterly recovery drill and record results |
+| Medium | Recovery drill schedule | Execute and record the quarterly recovery drill; close backup and full-host recovery gaps |
 | Low | Futurenet workflow | Optional; only needed when testing against upcoming protocol changes |
 
 ---

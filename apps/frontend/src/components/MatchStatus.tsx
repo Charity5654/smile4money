@@ -43,9 +43,30 @@ interface MatchStatusProps {
   matchId: string;
   /** Required reader; configure its network and contract deployment at the call site. */
   onFetchMatch: (matchId: string) => Promise<MatchData | null>;
+  /**
+   * Optional WebSocket endpoint for live match updates. Defaults to `/ws/matches`
+   * resolved against the current page origin. When the socket cannot be opened
+   * or closes, the component falls back to polling via `onFetchMatch`.
+   */
+  wsUrl?: string;
 }
 
 type FetchStatus = 'idle' | 'loading' | 'error';
+
+/** Shape of the messages pushed by the backend match-update WebSocket. */
+interface MatchUpdateMessage {
+  type?: string;
+  matchId?: string;
+  match?: Partial<MatchData>;
+  state?: MatchState;
+}
+
+/** Resolve the default WebSocket URL for the live match updates endpoint. */
+function resolveDefaultWsUrl(): string {
+  if (typeof window === 'undefined' || !window.location) return '';
+  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${protocol}//${window.location.host}/ws/matches`;
+}
 
 const TERMINAL_STATES: MatchState[] = ['Completed', 'Cancelled'];
 
@@ -80,7 +101,7 @@ function formatDuration(totalSeconds: number): string {
   return parts.join(' ');
 }
 
-export function MatchStatus({ matchId, onFetchMatch }: MatchStatusProps) {
+export function MatchStatus({ matchId, onFetchMatch, wsUrl }: MatchStatusProps) {
   const [matchData, setMatchData] = useState<MatchData | null>(null);
   const [fetchStatus, setFetchStatus] = useState<FetchStatus>('loading');
   const [errorMessage, setErrorMessage] = useState('');
@@ -130,20 +151,111 @@ export function MatchStatus({ matchId, onFetchMatch }: MatchStatusProps) {
     setFetchStatus('loading');
     fetchMatch();
 
-    // Poll every 10 seconds; stop automatically when a terminal state is reached.
-    // The interval is intentionally NOT re-created when matchData changes — we
-    // read the latest value through matchDataRef inside the callback instead.
-    const interval = setInterval(() => {
-      if (matchDataRef.current && TERMINAL_STATES.includes(matchDataRef.current.state)) {
-        clearInterval(interval);
-        return;
-      }
-      fetchMatch();
-    }, 10_000);
+    let interval: ReturnType<typeof setInterval> | null = null;
+    let socket: WebSocket | null = null;
+    let disposed = false;
 
-    return () => clearInterval(interval);
+    const stopPolling = () => {
+      if (interval !== null) {
+        clearInterval(interval);
+        interval = null;
+      }
+    };
+
+    const startPolling = () => {
+      if (interval !== null || disposed) return;
+      // Poll every 10 seconds; stop automatically when a terminal state is reached.
+      // The interval is intentionally NOT re-created when matchData changes — we
+      // read the latest value through matchDataRef inside the callback instead.
+      interval = setInterval(() => {
+        if (matchDataRef.current && TERMINAL_STATES.includes(matchDataRef.current.state)) {
+          stopPolling();
+          return;
+        }
+        fetchMatch();
+      }, 10_000);
+    };
+
+    const wsEndpoint = wsUrl ?? resolveDefaultWsUrl();
+
+    if (wsEndpoint && typeof WebSocket !== 'undefined') {
+      try {
+        socket = new WebSocket(wsEndpoint);
+      } catch {
+        socket = null;
+      }
+    }
+
+    if (socket) {
+      socket.onopen = () => {
+        if (disposed) return;
+        // Live updates are flowing — pause the polling fallback.
+        stopPolling();
+        try {
+          socket?.send(JSON.stringify({ type: 'subscribe', matchId }));
+        } catch {
+          // Sending failed; fall back to polling.
+          startPolling();
+        }
+      };
+
+      socket.onmessage = (event: MessageEvent) => {
+        if (disposed) return;
+        try {
+          const payload = JSON.parse(String(event.data)) as MatchUpdateMessage;
+          const incomingMatchId = payload.matchId ?? payload.match?.id;
+          if (incomingMatchId && incomingMatchId !== matchId) return;
+
+          if (payload.match) {
+            setMatchData((prev) => {
+              const next = { ...(prev ?? {}), ...payload.match } as MatchData;
+              return next;
+            });
+            setElapsedSecs(0);
+            setFetchStatus('idle');
+          } else if (payload.state) {
+            setMatchData((prev) => (prev ? { ...prev, state: payload.state as MatchState } : prev));
+            setElapsedSecs(0);
+            setFetchStatus('idle');
+          }
+        } catch {
+          // Ignore malformed messages; polling remains available as a fallback.
+        }
+      };
+
+      socket.onerror = () => {
+        if (disposed) return;
+        // Connection failed — resume polling so the UI stays up to date.
+        startPolling();
+      };
+
+      socket.onclose = () => {
+        if (disposed) return;
+        // Connection closed — resume polling so the UI stays up to date.
+        startPolling();
+      };
+    } else {
+      // No WebSocket support or endpoint — use polling only.
+      startPolling();
+    }
+
+    return () => {
+      disposed = true;
+      stopPolling();
+      if (socket) {
+        socket.onopen = null;
+        socket.onmessage = null;
+        socket.onerror = null;
+        socket.onclose = null;
+        try {
+          socket.close();
+        } catch {
+          // Ignore close errors during teardown.
+        }
+      }
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [matchId, fetchMatch]);
+  }, [matchId, fetchMatch, wsUrl]);
 
   // Tick every second while in PendingResult to keep the countdown live.
   // The ticker is intentionally separate from the polling interval so it can

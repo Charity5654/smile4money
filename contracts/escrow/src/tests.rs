@@ -2040,6 +2040,64 @@ fn test_submit_result_emits_event() {
 }
 
 #[test]
+fn test_oracle_cancels_aborted_active_match_and_refunds_both_players() {
+    let (env, contract_id, oracle, player1, player2, token, _admin, _safe_address) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let token_client = TokenClient::new(&env, &token);
+    let game_id = String::from_str(&env, "aborted-game");
+    let id = client.create_match(
+        &player1,
+        &player2,
+        &100,
+        &Some(token),
+        &game_id,
+        &Platform::Lichess,
+    );
+    client.deposit(&id, &player1);
+    client.deposit(&id, &player2);
+
+    client.cancel_aborted_match(&id, &game_id, &oracle);
+
+    assert_eq!(token_client.balance(&player1), 1000);
+    assert_eq!(token_client.balance(&player2), 1000);
+    assert_eq!(client.get_escrow_balance(&id), 0);
+    assert_eq!(client.get_match(&id).state, MatchState::Cancelled);
+    // A retry after an uncertain transaction result is idempotent.
+    client.cancel_aborted_match(&id, &game_id, &oracle);
+}
+
+#[test]
+fn test_cancel_aborted_match_requires_oracle_and_matching_game_id() {
+    let (env, contract_id, oracle, player1, player2, token, _admin, _safe_address) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let game_id = String::from_str(&env, "aborted-game");
+    let id = client.create_match(
+        &player1,
+        &player2,
+        &100,
+        &Some(token),
+        &game_id,
+        &Platform::Lichess,
+    );
+    client.deposit(&id, &player1);
+    client.deposit(&id, &player2);
+
+    assert_eq!(
+        client.try_cancel_aborted_match(&id, &game_id, &Address::generate(&env)),
+        Err(Ok(Error::Unauthorized))
+    );
+    assert_eq!(
+        client.try_cancel_aborted_match(
+            &id,
+            &String::from_str(&env, "different-game"),
+            &oracle,
+        ),
+        Err(Ok(Error::GameIdMismatch))
+    );
+    assert_eq!(client.get_match(&id).state, MatchState::Active);
+}
+
+#[test]
 fn test_cancel_match_emits_event() {
     let (env, contract_id, _oracle, player1, player2, token, _admin, _safe_address) = setup();
     let client = EscrowContractClient::new(&env, &contract_id);

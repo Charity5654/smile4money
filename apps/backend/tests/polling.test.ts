@@ -23,10 +23,10 @@ import {
  * Mock game poller for testing.
  */
 class MockGamePoller implements GamePoller {
-  private gameStatus: Map<string, 'in_progress' | 'completed'> = new Map();
+  private gameStatus: Map<string, 'in_progress' | 'completed' | 'cancelled'> = new Map();
   private gameResult: Map<string, 'Player1Wins' | 'Player2Wins' | 'Draw'> = new Map();
 
-  setGameStatus(gameId: string, status: 'in_progress' | 'completed'): void {
+  setGameStatus(gameId: string, status: 'in_progress' | 'completed' | 'cancelled'): void {
     this.gameStatus.set(gameId, status);
   }
 
@@ -40,6 +40,9 @@ class MockGamePoller implements GamePoller {
 
     if (status === 'in_progress') {
       return { status: 'in_progress' as const };
+    }
+    if (status === 'cancelled') {
+      return { status: 'cancelled' as const };
     }
 
     return {
@@ -551,6 +554,26 @@ describe('Game Polling System', () => {
 
       expect(getCurrentLedger).not.toHaveBeenCalled();
       expect(noLedgerStore.getJobByMatchId(1)).not.toBeNull();
+    });
+
+    it('calls the refund handler for a cancelled game and removes the job on success', async () => {
+      const cancelledPoller = new MockGamePoller();
+      cancelledPoller.setGameStatus('game-aborted', 'cancelled');
+      const cancelledStore = new PollingJobStore();
+      const job = cancelledStore.createJob(15, 'game-aborted', 'lichess');
+      const onGameCancelled = vi.fn().mockResolvedValue(undefined);
+      const cancelledWorker = new PollingWorker(cancelledStore, cancelledPoller, {
+        pollingIntervalMs: 100,
+        onGameCompleted: vi.fn().mockResolvedValue(undefined),
+        onGameCancelled,
+        onMaxAttemptsExceeded: vi.fn().mockResolvedValue(undefined),
+      });
+
+      const stop = cancelledWorker.start();
+      await stop();
+
+      expect(onGameCancelled).toHaveBeenCalledWith(expect.objectContaining({ matchId: 15 }), undefined);
+      expect(cancelledStore.getJob(job.id)).toBeNull();
     });
 
     it('calls onGameCompleted with job and result when game finishes', async () => {

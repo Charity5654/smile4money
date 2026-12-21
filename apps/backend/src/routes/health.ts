@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { runHealthCheck } from '../services/health-service.js';
+import { oracleSubmitStatus } from '../services/oracle-submit-breaker.js';
 import {
   ErrorCode,
   errorEnvelope,
@@ -24,20 +25,26 @@ router.get('/', async (req, res) => {
     version,
   });
 
-  if (!result.ok) {
-    const { error, ...details } = result.payload;
+  // #2523: the oracle is unavailable while its submission circuit is open
+  // (#2527); report it so uptime monitors page before matches start failing.
+  const oracle = oracleSubmitStatus();
+
+  if (!result.ok || !oracle.available) {
+    const { error, ...details } = result.ok
+      ? { ...result.payload, status: 'degraded', error: 'oracle: submission circuit open' }
+      : result.payload;
     return res.status(503).json(
       errorEnvelope(
         ErrorCode.SERVICE_UNAVAILABLE,
         userFacingErrorMessage(503),
         {
-          details: { ...details, healthError: error },
+          details: { ...details, oracle, healthError: error },
         },
       ),
     );
   }
 
-  return res.status(200).json(result.payload);
+  return res.status(200).json({ ...result.payload, oracle });
 });
 
 export default router;

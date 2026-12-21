@@ -299,14 +299,16 @@ fn get_admin_returns_the_configured_admin() {
 /// Give `player` exactly `wins` wins with 10 units of earnings each, by
 /// playing them against a throwaway opponent.
 fn give_wins(f: &Fixture, player: &Address, wins: u32) {
-    for i in 0..wins {
+    for _ in 0..wins {
         let opponent = Address::generate(&f.env);
-        let outcome = if i % 2 == 0 {
-            MatchOutcome::Player1Won
-        } else {
-            MatchOutcome::Player2Won
-        };
-        f.client.record_result(player, &opponent, &outcome, &10, &f.token, &f.source);
+        f.client.record_result(
+            player,
+            &opponent,
+            &MatchOutcome::Player1Won,
+            &10,
+            &f.token,
+            &f.source,
+        );
     }
 }
 
@@ -334,6 +336,25 @@ fn leaderboard_is_sorted_by_wins_descending() {
     assert_eq!(board.get(1).player, mid);
     assert_eq!(board.get(2).player, weak);
     assert_eq!(board.get(0).stats.wins, 3);
+}
+
+#[test]
+fn leaderboard_ranks_by_win_rate_before_win_count() {
+    let f = setup();
+    let perfect = Address::generate(&f.env);
+    let mixed = Address::generate(&f.env);
+    let opponent1 = Address::generate(&f.env);
+    let opponent2 = Address::generate(&f.env);
+    let opponent3 = Address::generate(&f.env);
+
+    record(&f, MatchOutcome::Player1Won, 10, &perfect, &opponent1);
+    record(&f, MatchOutcome::Player1Won, 10, &mixed, &opponent2);
+    record(&f, MatchOutcome::Player1Won, 10, &opponent3, &mixed);
+
+    let board = f.client.get_leaderboard(&10, &0);
+    let perfect_rank = board.iter().position(|entry| entry.player == perfect).unwrap();
+    let mixed_rank = board.iter().position(|entry| entry.player == mixed).unwrap();
+    assert!(perfect_rank < mixed_rank);
 }
 
 #[test]

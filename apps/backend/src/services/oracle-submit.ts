@@ -18,9 +18,8 @@
  * parameter store on every invocation, so changes apply without a restart.
  */
 
-import logger from '../logger.js';
-import { DlqEntry, writeToDlq } from '../queue.js';
-import { getOracleParams } from './oracle-params.js';
+import logger from "../logger.js";
+import { updateDlqEntry, writeToDlq, type DlqEntry } from "../queue.js";
 
 /** Configuration for retry behavior. */
 export interface RetryConfig {
@@ -43,84 +42,7 @@ export interface OracleSubmission {
   /** Chess platform game ID. */
   gameId: string;
   /** Game outcome. */
-  result: 'Player1Wins' | 'Player2Wins' | 'Draw';
-  /** Unique nonce for replay protection; each nonce may be used at most once. */
-  nonce: string;
-  /** Result timestamp (ms since epoch); must be after match creation and not in the future. */
-  timestamp: number;
-}
-
-/** Error raised when a submission fails pre-acceptance validation. */
-export class OracleSubmissionError extends Error {
-  constructor(
-    message: string,
-    readonly code:
-      | 'REPLAY_DETECTED'
-      | 'INVALID_TIMESTAMP'
-      | 'UNAUTHORIZED'
-      | 'MATCH_COMPLETED',
-  ) {
-    super(message);
-    this.name = 'OracleSubmissionError';
-  }
-}
-
-/** Context used to validate a submission before it is accepted. */
-export interface SubmissionValidationContext {
-  /** Match creation time (ms since epoch). */
-  matchCreatedAt: number;
-  /** Whether the match has already completed (results are immutable). */
-  matchCompleted?: boolean;
-  /** Current time provider; defaults to Date.now. */
-  now?: () => number;
-}
-
-/** In-memory set of nonces already accepted by this process. */
-const usedNonces = new Set<string>();
-
-/** Mark a nonce as used; exported for tests and cross-process seeding. */
-export function markNonceUsed(nonce: string): void {
-  usedNonces.add(nonce);
-}
-
-/** Clear the used-nonce set; exported for tests. */
-export function resetUsedNonces(): void {
-  usedNonces.clear();
-}
-
-/**
- * Validate a submission before acceptance.
- *
- * Rejects completed matches (finality), replayed nonces (replay protection),
- * and timestamps that are in the future or before match creation.
- */
-export function validateSubmission(
-  submission: OracleSubmission,
-  context: SubmissionValidationContext,
-): void {
-  if (context.matchCompleted) {
-    throw new OracleSubmissionError(
-      'Match already completed; result is immutable and cannot be overridden',
-      'MATCH_COMPLETED',
-    );
-  }
-  if (!submission.nonce || usedNonces.has(submission.nonce)) {
-    throw new OracleSubmissionError(
-      `Replay detected: nonce ${submission.nonce ?? '<missing>'} has already been used`,
-      'REPLAY_DETECTED',
-    );
-  }
-  const now = (context.now ?? Date.now)();
-  if (
-    !Number.isFinite(submission.timestamp) ||
-    submission.timestamp <= context.matchCreatedAt ||
-    submission.timestamp > now
-  ) {
-    throw new OracleSubmissionError(
-      `Invalid timestamp: ${submission.timestamp} must be after match creation (${context.matchCreatedAt}) and not in the future (${now})`,
-      'INVALID_TIMESTAMP',
-    );
-  }
+  result: "Player1Wins" | "Player2Wins" | "Draw";
 }
 
 /** Handler to check if a result already exists on-chain. */
@@ -146,12 +68,9 @@ export interface SubmissionAttempt {
 export function loadRetryConfig(): RetryConfig {
   const params = getOracleParams();
   return {
-    maxRetries:
-      params?.retryCount ?? parseInt(process.env.ORACLE_MAX_RETRIES ?? '5', 10),
-    baseDelayMs: parseInt(process.env.ORACLE_RETRY_BASE_MS ?? '1000', 10),
-    maxDelayMs: parseInt(process.env.ORACLE_RETRY_MAX_MS ?? '60000', 10),
-    timeoutMs:
-      params?.timeoutMs ?? parseInt(process.env.ORACLE_TIMEOUT_MS ?? '30000', 10),
+    maxRetries: parseInt(process.env.ORACLE_MAX_RETRIES ?? "5", 10),
+    baseDelayMs: parseInt(process.env.ORACLE_RETRY_BASE_MS ?? "1000", 10),
+    maxDelayMs: parseInt(process.env.ORACLE_RETRY_MAX_MS ?? "60000", 10),
   };
 }
 
@@ -170,7 +89,7 @@ export function loadRetryConfig(): RetryConfig {
  */
 export function calculateBackoffDelay(
   attempt: number,
-  config: RetryConfig
+  config: RetryConfig,
 ): number {
   const exponential = config.baseDelayMs * Math.pow(2, attempt);
   return Math.min(exponential, config.maxDelayMs);
@@ -195,7 +114,6 @@ export async function submitWithRetry(
   submission: OracleSubmission,
   handler: (sub: OracleSubmission) => Promise<void>,
   config: RetryConfig,
-  validation?: SubmissionValidationContext
 ): Promise<DlqEntry | undefined> {
   let lastError: Error | undefined;
 
@@ -210,25 +128,14 @@ export async function submitWithRetry(
       markNonceUsed(submission.nonce);
       if (attempt > 0) {
         logger.info(
-          {
-            matchId: submission.matchId,
-            decision_id: submission.decisionId,
-            attempt,
-          },
-          'oracle_submit: success after retries'
+          { matchId: submission.matchId, attempt },
+          "oracle_submit: success after retries",
         );
       }
       return undefined;
     } catch (err) {
       lastError = err instanceof Error ? err : new Error(String(err));
-      if (err instanceof OracleSubmissionError) {
-        logger.error(
-          { matchId: submission.matchId, code: err.code, error: err.message },
-          'oracle_submit: submission rejected'
-        );
-        throw err;
-      }
-      
+
       if (attempt < config.maxRetries) {
         const nextDelay = calculateBackoffDelay(attempt + 1, config);
         logger.warn(
@@ -239,7 +146,7 @@ export async function submitWithRetry(
             nextRetryDelayMs: nextDelay,
             error: lastError.message,
           },
-          'oracle_submit: transient failure, will retry'
+          "oracle_submit: transient failure, will retry",
         );
         await sleep(calculateBackoffDelay(attempt, config));
       }
@@ -247,18 +154,24 @@ export async function submitWithRetry(
   }
 
   // All retries exhausted — write to DLQ
-  const dlqEntry = await writeToDlq(submission, lastError?.message ?? 'Unknown error');
+  const dlqEntry = await writeToDlq(
+    submission,
+    lastError?.message ?? "Unknown error",
+  );
+  const attempts = config.maxRetries + 1;
+  const lastAttemptAt = Date.now();
+  await updateDlqEntry(dlqEntry.id, { attempts, lastAttemptAt });
   logger.error(
     {
       matchId: submission.matchId,
       decision_id: submission.decisionId,
       dlqId: dlqEntry.id,
-      attempts: config.maxRetries + 1,
+      attempts,
       lastError: lastError?.message,
     },
-    'oracle_submit: exhausted retries, written to DLQ'
+    "oracle_submit: exhausted retries, written to DLQ",
   );
-  return dlqEntry;
+  return { ...dlqEntry, attempts, lastAttemptAt };
 }
 
 /**
@@ -273,18 +186,14 @@ export async function submitWithRetry(
  */
 export async function retryDlqEntry(
   entry: DlqEntry,
-  handler: (sub: OracleSubmission) => Promise<void>
+  handler: (sub: OracleSubmission) => Promise<void>,
 ): Promise<boolean> {
   try {
     const submission = entry.payload as OracleSubmission;
     await handler(submission);
     logger.info(
-      {
-        dlqId: entry.id,
-        decision_id: submission.decisionId,
-        totalAttempts: entry.attempts,
-      },
-      'oracle_submit: DLQ entry resolved'
+      { dlqId: entry.id, totalAttempts: entry.attempts },
+      "oracle_submit: DLQ entry resolved",
     );
     return true;
   } catch (err) {
@@ -295,7 +204,7 @@ export async function retryDlqEntry(
         attempt: entry.attempts,
         error: err instanceof Error ? err.message : String(err),
       },
-      'oracle_submit: DLQ retry failed'
+      "oracle_submit: DLQ retry failed",
     );
     return false;
   }
@@ -325,7 +234,6 @@ export async function submitWithIdempotence(
   handler: (sub: OracleSubmission) => Promise<void>,
   existenceChecker: ExistenceChecker,
   config: RetryConfig,
-  validation?: SubmissionValidationContext
 ): Promise<DlqEntry | undefined> {
   if (validation) {
     validateSubmission(submission, validation);
@@ -335,12 +243,8 @@ export async function submitWithIdempotence(
     const alreadyExists = await existenceChecker(submission.matchId);
     if (alreadyExists) {
       logger.info(
-        {
-          matchId: submission.matchId,
-          gameId: submission.gameId,
-          decision_id: submission.decisionId,
-        },
-        'oracle_submit: result already exists on-chain, skipping'
+        { matchId: submission.matchId, gameId: submission.gameId },
+        "oracle_submit: result already exists on-chain, skipping",
       );
       return undefined;
     }
@@ -351,7 +255,7 @@ export async function submitWithIdempotence(
         decision_id: submission.decisionId,
         error: err instanceof Error ? err.message : String(err),
       },
-      'oracle_submit: existence check failed, proceeding with submission'
+      "oracle_submit: existence check failed, proceeding with submission",
     );
     // Continue with submission attempt even if existence check fails
   }
@@ -480,6 +384,43 @@ export class SorobanSettlementClient implements SettlementClient {
       throw new Error("Unable to read escrow match");
     }
     return scValToNative(simulation.result.retval) as ChainMatch;
+  }
+
+  async cancelAbortedMatch(matchId: number, gameId: string): Promise<void> {
+    const match = await this.getMatch(matchId);
+    if (match.id !== BigInt(matchId) || match.game_id !== gameId) {
+      throw new Error("Aborted game does not match the escrow record");
+    }
+    if (match.state[0] === "Cancelled") return;
+    if (match.state[0] !== "Active") {
+      throw new Error(`Cannot refund aborted game from escrow state ${match.state[0]}`);
+    }
+
+    const transaction = await this.server.prepareTransaction(
+      await this.build(
+        this.contract.call(
+          "cancel_aborted_match",
+          nativeToScVal(BigInt(matchId), { type: "u64" }),
+          nativeToScVal(gameId, { type: "string" }),
+          new Address(this.signer.publicKey()).toScVal(),
+        ),
+      ),
+    );
+    transaction.sign(this.signer);
+    const response = await this.server.sendTransaction(transaction);
+    if (response.status === "ERROR") {
+      throw new Error("Soroban rejected the aborted-match refund transaction");
+    }
+
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      const status = await this.status(response.hash);
+      if (status === "SUCCESS") return;
+      if (status === "FAILED") {
+        throw new Error("Aborted-match refund failed on-chain");
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
+    }
+    throw new Error("Timed out waiting for the aborted-match refund transaction");
   }
 
   async prepare(submission: OracleSubmission) {

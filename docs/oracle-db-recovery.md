@@ -1,26 +1,39 @@
 # Oracle Database Recovery
 
-How the oracle's durable data is backed up, how much can be lost, how long recovery takes, and how to restore. The restore is rehearsed automatically by `apps/backend/tests/store/sqlite-backup-restore.test.ts` on every CI run, including restoring from an encrypted backup.
+How the oracle's durable data should be backed up and restored. The CI test
+`apps/backend/tests/store/sqlite-backup-restore.test.ts` exercises the backup/restore helpers,
+including encryption; it does not prove that production backups are running or that full
+infrastructure recovery has been rehearsed.
 
-## Automated backup service
+## Backup scheduling and current status
 
-`apps/backend/src/store/backup-scheduler.ts` runs the backups on a schedule inside the backend process. It snapshots every protected database, encrypts each snapshot at rest, prunes past the retention window, and alerts (logs an error and increments the failure counter) when a run fails. The manual CLI below remains available for ad-hoc backups and restores.
+The repository contains a scheduled-backup helper in `apps/backend/src/store/sqlite-backup.ts`
+and a manual CLI in `apps/backend/src/cli/db-backup.ts`. The backend runtime does not currently
+invoke `startScheduledBackups`, so the helper alone does not create periodic backups. Until a
+runtime scheduler or external job is configured and monitored, run backups through an explicitly
+managed schedule and verify the results. Do not assume a production backup exists because the
+application is running.
+
+The helper encrypts snapshots only when `BACKUP_ENCRYPTION_KEY` is supplied; this is not enforced
+by the helper. Production procedures must require encryption and keep the key outside the host.
+The helper's default protected database list includes `oracle-queue.db`, `match-store.db` and
+`oracle-evidence.db`; verify the deployed configuration covers all three.
 
 ### Configuration
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `BACKUP_ENABLED` | `true` | Set to `false` to disable the scheduler (e.g. in local dev). |
-| `BACKUP_DIR` | `apps/backend/data/backups` | **Backup location.** Directory where encrypted snapshots are written. Point this at a mounted volume or synced directory. |
-| `BACKUP_INTERVAL_MS` | `3600000` (1 hour) | How often the scheduled backup runs. |
-| `BACKUP_RETENTION_DAYS` | `35` | Backups older than this are pruned after each run. |
-| `BACKUP_ENCRYPTION_KEY` | *(none)* | Secret used to encrypt backups at rest (AES-256-GCM). **Required** when `BACKUP_ENABLED` is true; the scheduler refuses to start without it. |
+| `BACKUP_DIR` | `./backups` in the helper; `.env.example` sets `./backups` | Local backup directory by default. It is not off-host storage; configure an independent destination. |
+| `BACKUP_INTERVAL_MS` | No verified runtime schedule; env parsing defaults to `3600000`, helper defaults to `21600000`, `.env.example` sets `86400000` (24 hours) | Set the effective production interval to at most one hour to meet the stated RPO. Confirm which scheduler consumes it. |
+| `BACKUP_RETENTION_DAYS` | No verified runtime policy; env parsing/helper default to `7`, `.env.example` sets `30` | Set and verify the production retention policy; the disaster-recovery plan targets 35 days. |
+| `BACKUP_ENCRYPTION_KEY` | No key by default | Supply via the secret manager. The helper does not enforce that it is set; production must verify encryption before storing or copying backups. |
 
-The scheduler backs up both `oracle-queue.db` and `match-store.db` on each run.
+The backup helper's default database list also includes `oracle-evidence.db`. Confirm that all
+three databases exist and are included in the deployed schedule.
 
 ### Encryption at rest
 
-- Each snapshot is encrypted with AES-256-GCM using a key derived from `BACKUP_ENCRYPTION_KEY`.
+- When `BACKUP_ENCRYPTION_KEY` is supplied, each snapshot is encrypted with AES-256-GCM using a key derived from it.
 - Encrypted files are named `<database>.<UTC time>.db.enc` and carry the IV and auth tag alongside the ciphertext. A tampered or truncated file fails authentication on decrypt.
 - Store `BACKUP_ENCRYPTION_KEY` in the platform's secret manager, **not** in the repo or the backup directory. Losing the key means the backups cannot be restored.
 - Because files are already encrypted, the off-host copy step does not need to add its own encryption (though it may).
@@ -30,7 +43,7 @@ Three mechanisms keep this document honest:
 
 - **Integrity checks** (`apps/backend/src/store/sqlite-integrity.ts`) run periodically against the live databases, record every result, and alert on failure. They catch corruption before a backup or restore depends on it.
 - **Schema migrations** (`apps/backend/src/store/sqlite-migrations.ts`) version schema changes, track applied versions in each database, and support rollback.
-- **The quarterly drill** exercises a real restore with `verifyRestore` and confirms the RTO/RPO targets below still hold.
+- **The quarterly drill** restores a real off-host backup in isolation and confirms the RTO/RPO targets below still hold. The helper-level `verifyRestore` function is not exposed as a CLI command.
 
 ## What is protected
 
@@ -38,6 +51,7 @@ Three mechanisms keep this document honest:
 |---|---|---|---|
 | `oracle-queue.db` | `apps/backend/data/oracle-queue.db` | `oracle_dlq`: result submissions that failed and are waiting to be retried | Each row is a **pending settlement**. Losing it means a finished game is never submitted, and the players must fall back to `claim_timeout`. |
 | `match-store.db` | `apps/backend/data/match-store.db` | Match records: players, usernames, stake, game ID, platform | Needed to verify player identities before a result is submitted. |
+| `oracle-evidence.db` | `apps/backend/data/oracle-evidence.db` | Provider evidence and operator decisions | Needed to audit and resolve verification decisions. |
 
 The chain is the source of truth for funds and match state. These databases hold work in progress that the chain does not know about yet. That is exactly what a backup has to save.
 
@@ -47,14 +61,14 @@ Rate-limit and circuit-breaker databases hold short-lived counters that rebuild 
 
 | Objective | Target | How it is met |
 |---|---|---|
-| **Backup frequency** | Every hour, plus before every deploy | Scheduled `db-backup backup` (below) |
-| **Recovery point (RPO)** | At most **1 hour** of new entries lost | Hourly online snapshots |
-| **Recovery time (RTO)** | Service accepting work again within **30 minutes** of the decision to restore | Restore is one command; the databases are small |
-| **Retention** | **35 days**, and always at least the newest backup | `pruneBackups`, run after every backup |
-| **Rehearsal** | Every CI run (automated), plus a manual drill each quarter | `sqlite-backup-restore.test.ts`; drill steps below |
-| **Integrity** | Checked hourly, results recorded, failures alerted | `sqlite-integrity.ts`; see *Integrity checks* below |
+| **Backup frequency target** | Every hour, plus before every deploy | Requires a configured and monitored scheduler or external job; not currently demonstrated |
+| **Recovery point (RPO) target** | At most **1 hour** of new entries lost | Requires verified hourly backups copied off-host |
+| **Recovery time (RTO) target** | Service accepting work again within **30 minutes** of the decision to restore | Database-only target; full-host recovery has a separate target in the disaster-recovery plan |
+| **Retention target** | **35 days**, and always at least the newest backup | Configure and verify the actual policy |
+| **Rehearsal** | CI helper tests plus a manual drill each quarter | CI tests do not replace the real-backup drill below |
+| **Integrity** | Checked at least hourly, results recorded, failures alerted | Configure and verify production scheduling; see *Integrity checks* below |
 
-The RTO and RPO targets are **validated by the quarterly drill**: if a timed restore from a real backup exceeds 30 minutes, or the drill shows more than an hour of data at risk, the targets or the procedure must be revised.
+The RTO and RPO targets must be **validated by a quarterly drill using a real off-host backup**. A CI helper test is not a production recovery drill. If a timed restore exceeds 30 minutes, or the newest usable backup is more than an hour old, the target is missed and the procedure or objective must be revised.
 
 **What a 1-hour RPO means in practice.** A settlement that entered the queue after the last backup is lost on restore. The match stays `Active` or `PendingResult` on-chain, so nothing is paid out wrongly. Operators re-submit the result once the oracle is back; see *After a restore* below. If the result can't be recovered, both players can reclaim their stakes with `claim_timeout` after the on-chain timeout (about 7 days).
 
@@ -64,17 +78,22 @@ The RTO and RPO targets are **validated by the quarterly drill**: if a timed res
 
 ```sh
 cd apps/backend
-# Snapshot, verify the snapshot, prune past 35 days. Exits non-zero on failure.
+# Supply BACKUP_ENCRYPTION_KEY through the secret manager's supported environment
+# injection before running these commands; without it, CLI backups are plaintext.
 npx tsx src/cli/db-backup.ts backup data/oracle-queue.db /var/backups/oracle
 npx tsx src/cli/db-backup.ts backup data/match-store.db  /var/backups/oracle
+npx tsx src/cli/db-backup.ts backup data/oracle-evidence.db /var/backups/oracle
 ```
 
 - **Safe while running.** Backups use SQLite's `VACUUM INTO`, which takes a consistent snapshot while the service keeps writing (WAL mode). Each backup is a single self-contained file.
 - **Never overwrites.** Files are named `<database>.<UTC time>.db`, and an existing file is never overwritten.
-- **Store off-host.** Keep backups off the host: copy `BACKUP_DIR` to object storage after each run. The files are already encrypted at rest; the tables hold usernames and wallet addresses, so restrict access to operators.
-- **Alert on failure.** The scheduler logs an error and increments a failure counter when a run fails; wire that counter to your alerting. If you run the CLI manually instead, alert when it exits non-zero.
+- **Store off-host.** Copy verified backups to storage independent of the host after each run. The databases contain usernames and wallet addresses, so restrict access to operators.
+- **Alert on failure.** Alert on a non-zero CLI exit or a failed scheduled run, and alert if the latest successful off-host copy is older than one hour.
 
-The scheduler replaces the need for a crontab. If you prefer an external scheduler, disable `BACKUP_ENABLED` and keep the cron entries below:
+An external scheduler or a verified runtime integration is required until scheduling is wired
+into the deployed backend. If using cron, configure the interval, key, destination, verification,
+off-host copy, and alerting together; the example commands below do not by themselves establish
+the required off-host copy:
 
 ```cron
 0 * * * * cd /srv/smile4money/apps/backend && npx tsx src/cli/db-backup.ts backup data/oracle-queue.db /var/backups/oracle
@@ -83,7 +102,7 @@ The scheduler replaces the need for a crontab. If you prefer an external schedul
 
 ## Integrity checks
 
-`apps/backend/src/store/sqlite-integrity.ts` runs SQLite's `PRAGMA integrity_check` (and `PRAGMA foreign_key_check`) against each protected database. It is scheduled periodically — hourly alongside the backups — and:
+`apps/backend/src/store/sqlite-integrity.ts` provides SQLite `PRAGMA integrity_check` (and `PRAGMA foreign_key_check`) checks against protected databases. Configure and verify a production schedule for these checks; do not assume they run hourly alongside backups. Each check should:
 
 - **Records every result** (timestamp, database, pass/fail, and the first reported problem) so trends and past corruption are visible.
 - **Logs and alerts on failure.** A failed check exits non-zero and raises an alert; treat it as an incident and follow *Restoring* below.
@@ -127,14 +146,12 @@ Migrations run automatically on startup and are applied before the store accepts
 ## Restoring
 
 1. **Stop the backend** so nothing writes during the restore.
-2. **Pick the newest backup** taken before the incident. Scheduled backups are encrypted (`*.db.enc`); decrypt one first, then check it:
-   ```sh
-   # Decrypt using the same BACKUP_ENCRYPTION_KEY the scheduler used.
-   npx tsx src/cli/db-backup.ts decrypt \
-     "$BACKUP_DIR/oracle-queue.<time>.db.enc" /tmp/oracle-queue.<time>.db
-   npx tsx src/cli/db-backup.ts verify /tmp/oracle-queue.<time>.db
-   ```
-   `decrypt` fails if the file was tampered with or the key is wrong. `verify` must report `"ok": true`; the `tables` field shows the row counts. (Backups taken with the manual CLI are unencrypted and can be verified directly.)
+2. **Pick the newest backup** taken before the incident. For an encrypted backup, use the
+   approved, tested decryption procedure with the key retrieved from the secret manager. The
+   current CLI does not provide a `decrypt` subcommand; if no approved procedure is available,
+   stop and escalate rather than bypassing encryption or restoring an unverified file. Run
+   `npx tsx src/cli/db-backup.ts verify <decrypted-file>` and confirm `"ok": true`; the `tables`
+   field shows row counts. Unencrypted manual backups can be verified directly.
 3. **Keep the damaged database**, if it exists, for the post-incident report:
    ```sh
    mv data/oracle-queue.db data/oracle-queue.db.broken
@@ -144,8 +161,9 @@ Migrations run automatically on startup and are applied before the store accepts
    npx tsx src/cli/db-backup.ts restore /tmp/oracle-queue.<time>.db data/oracle-queue.db
    ```
    The backup is verified again first; an unhealthy backup is refused and the target is not touched. The target's stale `-wal`/`-shm` files are removed, so they can't be replayed onto the restored data.
-5. **Repeat for `match-store.db`** if it was affected.
-6. **Start the backend** and confirm the retry worker picks up the restored DLQ entries (`oracle_dlq: retrying oracle submission` in the logs).
+5. **Repeat for each affected database**, including `match-store.db` and `oracle-evidence.db`.
+6. **Start the backend** and confirm the retry worker picks up the restored DLQ entries
+   (`oracle_dlq: retrying oracle submission` in the logs).
 
 ### After a restore
 
@@ -157,14 +175,12 @@ Migrations run automatically on startup and are applied before the store accepts
 
 The drill validates the RTO/RPO objectives above against a real backup. It is run every quarter and its outcome is recorded in the operations log.
 
-1. Copy the latest production backup to a staging host.
-2. Run the automated restore rehearsal with `verifyRestore`, which restores the backup into a scratch location, runs the integrity check on the restored data, and reports whether the restore is sound:
-   ```sh
-   cd apps/backend
-   npx tsx src/cli/db-backup.ts verifyRestore /var/backups/oracle/oracle-queue.<time>.db
-   ```
-   It must report `"ok": true`.
-3. Run steps 2–6 of *Restoring* there, and time them against the 30-minute RTO.
+1. Copy the latest production backup to an isolated staging host.
+2. Verify its integrity and row counts. For encrypted files, the current CLI does not expose a
+   `decrypt` command; use the approved, tested decryption procedure before invoking `verify`.
+3. Run steps 2–6 of *Restoring* there, and time them against the 30-minute RTO. The current CLI
+   also does not expose a `verifyRestore` command; a scratch restore must use the restore command
+   and then be checked with `integrity`.
 4. Compare the restored `oracle_dlq` count with the count in the backup's `verify` output.
 5. Confirm the restored database reports the expected schema version (`migrate` output) and that `rollback` works on a copy.
 6. Record the result, the measured recovery time, and any problems in the operations log. If the RTO or RPO was not met, update this document and the runbook.

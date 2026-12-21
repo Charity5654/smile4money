@@ -155,13 +155,8 @@ The value stored on-chain for each match result. `game_id` is stored alongside t
 
 ## Errors
 
-| Code | Name | Description |
-|------|------|-------------|
-| 1 | `Unauthorized` | Caller is not the registered admin |
-| 2 | `AlreadySubmitted` | A result has already been stored for this `match_id` |
-| 3 | `ResultNotFound` | No result exists for the given `match_id` |
-| 4 | `AlreadyInitialized` | Contract has already been initialized |
-| 5 | `InvalidGameId` | `game_id` exceeds the 64-byte maximum length |
+The complete, current list of error codes and their meanings is maintained in
+the [API reference](../../docs/api-reference.md#oracle-contract-errors).
 
 ---
 

@@ -615,6 +615,15 @@ pub enum DataKey {
 
     /// The `n`th [`PayoutEntry`] of an address, written once (#2068).
     PayoutHistory(Address, u32),
+
+    /// The scheduled maintenance window awaiting execution, if any (#2544).
+    MaintenanceWindow,
+
+    /// Number of [`MaintenanceWindow`]s recorded (#2544).
+    MaintenanceWindowLen,
+
+    /// The `n`th [`MaintenanceWindow`] record, written once (#2544).
+    MaintenanceWindowAt(u32),
 }
 
 /// The name `lib.rs` uses for [`Role`].
@@ -740,4 +749,37 @@ pub struct AdminAuditEntry {
     pub timestamp: u64,
     /// The action's parameters, in the entry point's argument order.
     pub params: soroban_sdk::Vec<soroban_sdk::Val>,
+}
+
+/// A scheduled maintenance window during which the contract is paused
+/// (#2544).
+///
+/// The admin schedules a window ahead of time by supplying the ledger
+/// timestamps (seconds) at which the contract should pause and unpause.
+/// Once `start_timestamp` is reached, any caller may trigger the scheduled
+/// pause; once `end_timestamp` is reached, any caller may trigger the
+/// scheduled unpause. The admin is notified (via an event) when a window is
+/// scheduled and when it is executed.
+///
+/// A window is considered *active* while `start_timestamp <= now < end_timestamp`.
+/// Windows whose `end_timestamp` has passed are considered *expired* and can
+/// no longer be executed.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MaintenanceWindow {
+    /// Unique, auto-incrementing identifier for this window.
+    pub id: u32,
+    /// Ledger timestamp (seconds) at which the contract should be paused.
+    pub start_timestamp: u64,
+    /// Ledger timestamp (seconds) at which the contract should be unpaused.
+    /// Must be strictly greater than `start_timestamp`.
+    pub end_timestamp: u64,
+    /// The admin that scheduled this window.
+    pub scheduled_by: Address,
+    /// Ledger timestamp (seconds) at which the window was scheduled.
+    pub scheduled_at: u64,
+    /// Whether the scheduled pause has already been executed.
+    pub pause_executed: bool,
+    /// Whether the scheduled unpause has already been executed.
+    pub unpause_executed: bool,
 }

@@ -5,6 +5,7 @@ import type { DlqEntry } from "../src/store/persistent-queue-store.js";
 import { createMetricsRouter } from "../src/routes/metrics.js";
 import { httpRequestMetrics } from "../src/middleware/http-metrics.js";
 import { createHttpMetrics } from "../src/services/http-metrics.js";
+import { createMatchMetrics } from "../src/services/match-metrics.js";
 
 const NOW = 100_000;
 
@@ -24,6 +25,24 @@ function entry(id: string, createdAt: number, attempts: number): DlqEntry {
 }
 
 describe("GET /metrics", () => {
+  it("exposes match success and error rates", () => {
+    const metrics = createMatchMetrics();
+    metrics.recordSuccess();
+    metrics.recordSuccess();
+    metrics.recordFailure();
+
+    expect(metrics.snapshot()).toEqual({
+      total: 3,
+      successful: 2,
+      failed: 1,
+      successRate: 2 / 3,
+      errorRate: 1 / 3,
+    });
+    expect(metrics.render()).toContain("match_success_rate 0.6666666666666666");
+    expect(metrics.render()).toContain("match_error_rate 0.3333333333333333");
+    expect(metrics.render()).toContain('match_completions_total{status="success"} 2');
+    expect(metrics.render()).toContain('match_completions_total{status="failure"} 1');
+  });
   it("exposes DLQ depth, oldest-entry age, and cumulative retry histogram", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(NOW);
