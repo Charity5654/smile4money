@@ -109,6 +109,9 @@ fn is_zero_address(env: &Env, addr: &Address) -> bool {
     addr == &zero_address
 }
 
+// #2532: add_token / remove_token / is_token_allowlisted.
+mod token_allowlist;
+
 /// The trustless chess-match escrow contract.
 ///
 /// This unit struct is a marker and carries no state of its own. All state lives

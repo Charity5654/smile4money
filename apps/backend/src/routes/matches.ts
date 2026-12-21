@@ -212,6 +212,15 @@ matchesRouter.get('/export', exportMatches);
 matchesRouter.get('/export.:format', exportMatches);
 matchesRouter.get('/export/:format', exportMatches);
 matchesRouter.get('/history/export', exportMatches);
+
+// #2533: paginated match history (limit/offset, default 50). Registered ahead
+// of the unpaginated `listMatches` route below, which it supersedes.
+import { eloCheck, listMatchesPage, listPlayerMatchesPage } from './match-pagination';
+matchesRouter.get('/', listMatchesPage);
+matchesRouter.get('/player/:playerId', listPlayerMatchesPage);
+// #2530: Elo validation / optional gap filtering for a prospective pairing.
+matchesRouter.get('/elo-check', eloCheck);
+
 matchesRouter.get('/history/export.:format', exportMatches);
 matchesRouter.get('/history', exportMatches);
 matchesRouter.get('/history.:format', exportMatches);
