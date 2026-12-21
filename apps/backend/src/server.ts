@@ -56,6 +56,8 @@ async function checkResultExistsOnChain(matchId: number): Promise<boolean> {
   return false; // For now, assume it doesn't exist so retries will attempt submission
 }
 
+let guardedOracleSubmit: ((submission: OracleSubmission) => Promise<void>) | undefined;
+
 /**
  * Oracle retry handler for reprocessing DLQ entries.
  *
@@ -65,7 +67,10 @@ async function checkResultExistsOnChain(matchId: number): Promise<boolean> {
  */
 async function retryOracleSubmission(entry: DlqEntry): Promise<void> {
   try {
-    await retryDlqSubmission(entry, submitOracleResultToContract, checkResultExistsOnChain);
+    // #2527: fail fast while the chain keeps failing instead of adding load.
+    guardedOracleSubmit ??= (await import('./services/oracle-submit-breaker.js'))
+      .withOracleSubmitBreaker(submitOracleResultToContract);
+    await retryDlqSubmission(entry, guardedOracleSubmit, checkResultExistsOnChain);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     logger.warn(

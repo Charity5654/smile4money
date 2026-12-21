@@ -1591,6 +1591,73 @@ oracle.submit_result(&match_id, &game_id, &MatchResult::Draw);
 
 The off-chain backend (`apps/backend`) exposes `POST /api/matches`, `POST /api/oracle/submit-result`, `POST /api/oracle/validate-result`, `POST /api/validate-game`, and `GET /health`. This section documents its error response contract; see `docs/oracle.md` for the off-chain oracle's design.
 
+### Rate limits
+
+`POST /api/validate-game` is rate limited per client (#2528). The other
+endpoints currently have no request limit.
+
+| Client | Key | Limit |
+|--------|-----|-------|
+| Unauthenticated | client IP (`X-Forwarded-For` is honoured only from configured trusted proxies) | 100 requests, refilled at 100 per 60 s (token bucket) |
+
+- **Limits are per backend instance.** The in-memory store is the default
+  (`RATE_LIMIT_STORE=memory`); with several instances behind a load balancer,
+  set `RATE_LIMIT_STORE=sqlite` for one shared count.
+- **Fails open:** if the counter store errors, the request is allowed and the
+  failure is logged.
+- **Per-tier budgets** (`anonymous` 60/min, `free` 100/min, `pro` 1000/min,
+  `enterprise` 10000/min) are defined in `middleware/rate-limit.ts`
+  (`DEFAULT_RATE_LIMIT_TIERS`). They apply only where a route passes `tiers`;
+  none does yet.
+
+Every response from a rate-limited endpoint carries:
+
+| Header | Meaning |
+|--------|---------|
+| `X-RateLimit-Limit` | Requests allowed in a full bucket. |
+| `X-RateLimit-Remaining` | Requests left right now. |
+| `X-RateLimit-Reset` | Seconds until the bucket is full again. |
+| `Retry-After` | Only on `429`: seconds to wait before retrying. |
+
+When the limit is exceeded the API returns `429 Too Many Requests` with the
+standard error envelope and code `RATE_LIMITED`:
+
+```json
+{ "error": { "code": "RATE_LIMITED", "message": "Too many requests, please try again later" } }
+```
+
+Clients should wait `Retry-After` seconds, then retry with exponential
+backoff. Watch `X-RateLimit-Remaining` to slow down before hitting 429.
+
+The backend's own outbound limits towards Lichess and Chess.com are separate
+and are described in [API_RATE_LIMITING.md](../API_RATE_LIMITING.md).
+
+### Health and monitoring
+
+| Endpoint | Use |
+|----------|-----|
+| `GET /health` (`routes/health.ts`) | Dependency check (database, Stellar RPC, and optionally limiters, queue and providers via the `HEALTH_INCLUDE_*` flags) plus oracle availability (#2523). The body includes an `oracle` block: `available`, `circuit`, `consecutiveFailures`, `retryAfterMs`, `lastSuccessAt`, `lastFailureAt`, `lastError`. Returns `503 SERVICE_UNAVAILABLE` when a dependency is down **or** while the oracle submission circuit is open (`status: "degraded"`, `healthError: "oracle: submission circuit open"`). |
+| `GET /metrics` (`routes/metrics.ts`) | Prometheus: HTTP, DLQ and provider metrics. |
+| `GET /metrics/oracle` | Prometheus: `smile4money_oracle_up`, `smile4money_oracle_submit_circuit_state` (0 closed, 1 half-open, 2 open), `smile4money_oracle_submit_consecutive_failures`, `smile4money_oracle_submissions_total{outcome}`, `smile4money_oracle_last_success_timestamp_seconds`, `smile4money_process_uptime_seconds`. |
+
+**Suggested alerts:**
+- `smile4money_oracle_up == 0` for 5 minutes;
+- `time() - smile4money_oracle_last_success_timestamp_seconds > 3600` while matches are pending;
+- `/health` returning non-200.
+
+**Oracle submission circuit breaker (#2527).** After
+`ORACLE_SUBMIT_CB_FAILURE_THRESHOLD` consecutive failed submissions (default
+5), the circuit opens. Submissions then fail fast with `OracleCircuitOpenError`
+and stay queued.
+
+- **Recovery:** after `ORACLE_SUBMIT_CB_COOLDOWN_MS` (default 30000) one probe
+  is allowed. The circuit closes after `ORACLE_SUBMIT_CB_SUCCESS_THRESHOLD`
+  successes (default 1); a failed probe doubles the cooldown, up to
+  `ORACLE_SUBMIT_CB_MAX_COOLDOWN_MS` (default 600000).
+- **Contract rejections don't count:** replay, bad timestamp, unauthorized and
+  already-completed are refusals from a working service, so they never open
+  the circuit.
+
 ### Result submission pre-validation
 
 `POST /api/oracle/validate-result` accepts the same `matchId`, `gameId`,

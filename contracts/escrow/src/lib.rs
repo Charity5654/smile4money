@@ -2919,3 +2919,5 @@ mod tests_draws_decimals;
 
 #[cfg(test)]
 mod tests_admin_audit;
+
+mod version;
