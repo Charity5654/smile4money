@@ -20,8 +20,8 @@ function createLimiter(options) {
     };
     const limiter = new Bottleneck(config);
     // Log rate limit events
-    limiter.on('debug', (eventInfo, param) => {
-        if (eventInfo.message === 'Dropping due to time limit') {
+    limiter.on('debug', (eventInfo) => {
+        if (eventInfo?.message === 'Dropping due to time limit') {
             const counts = limiter.counts();
             logger.debug({ service: options.name, queued: counts.QUEUED }, `${options.name}: request queued (${counts.QUEUED} waiting)`);
         }
@@ -49,7 +49,7 @@ export function getLichessLimiter() {
         name: 'Lichess',
         maxRequests,
         periodMs,
-        maxConcurrent: 1, // Lichess prefers sequential requests
+        maxConcurrent: 1,
     });
 }
 /**
@@ -63,7 +63,7 @@ export function getChessDotComLimiter() {
         name: 'Chess.com',
         maxRequests,
         periodMs,
-        maxConcurrent: 1, // Chess.com also prefers sequential requests
+        maxConcurrent: 1,
     });
 }
 /**
@@ -76,7 +76,12 @@ let chessDotComLimiter = null;
  */
 export function getLichessLimiterSingleton() {
     if (!lichessLimiter) {
-        lichessLimiter = getLichessLimiter();
+        lichessLimiter = createLimiter({
+            name: 'Lichess',
+            maxRequests: parseInt(process.env.LICHESS_RATE_LIMIT || '30', 10),
+            periodMs: parseInt(process.env.LICHESS_RATE_PERIOD_MS || String(60000), 10),
+            maxConcurrent: 1,
+        });
     }
     return lichessLimiter;
 }
@@ -85,7 +90,12 @@ export function getLichessLimiterSingleton() {
  */
 export function getChessDotComLimiterSingleton() {
     if (!chessDotComLimiter) {
-        chessDotComLimiter = getChessDotComLimiter();
+        chessDotComLimiter = createLimiter({
+            name: 'Chess.com',
+            maxRequests: parseInt(process.env.CHESSDOTCOM_RATE_LIMIT || '20', 10),
+            periodMs: parseInt(process.env.CHESSDOTCOM_RATE_PERIOD_MS || String(60000), 10),
+            maxConcurrent: 1,
+        });
     }
     return chessDotComLimiter;
 }

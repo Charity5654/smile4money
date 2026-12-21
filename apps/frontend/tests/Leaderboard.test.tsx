@@ -67,12 +67,16 @@ describe('Leaderboard â€” rendering', () => {
     expect(screen.getByTestId('leaderboard-loading')).toBeInTheDocument();
   });
 
-  it('renders a row per entry with wins, losses, draws and earnings', async () => {
-    const fetchPage = vi.fn().mockResolvedValue([entry('GAAA', 5, '2500')]);
+  it('renders a row per entry with win rate, record and earnings', async () => {
+    const row = entry('GAAA', 5, '2500');
+    row.stats.losses = 3;
+    row.stats.draws = 2;
+    const fetchPage = vi.fn().mockResolvedValue([row]);
     render(<Leaderboard contractId={CONTRACT} fetchPage={fetchPage} />);
 
     await screen.findByTestId('leaderboard-table');
     expect(screen.getAllByTestId('leaderboard-row')).toHaveLength(1);
+    expect(screen.getByText('50.0%')).toBeInTheDocument();
     expect(screen.getByText('5')).toBeInTheDocument();
     // Unknown assets retain their raw, explicitly named denomination.
     expect(screen.getByText('2500 smallest units (CTOKENADDRESS)')).toBeInTheDocument();
@@ -117,7 +121,7 @@ describe('Leaderboard â€” column headers', () => {
   it('labels every column so the table is readable', async () => {
     render(<Leaderboard contractId={CONTRACT} fetchPage={vi.fn().mockResolvedValue(rows(2))} />);
     await screen.findByTestId('leaderboard-table');
-    for (const header of ['#', 'Player', 'W', 'L', 'D', 'Earnings']) {
+    for (const header of ['#', 'Player', 'Win rate', 'W', 'L', 'D', 'Earnings']) {
       expect(screen.getByRole('columnheader', { name: header })).toBeInTheDocument();
     }
   });

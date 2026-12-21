@@ -65,6 +65,10 @@ export const ESCROW_ERRORS = {
   CannotRemoveDefaultToken: 37,
   TokenBalanceOverflow: 38,
   UnknownToken: 39,
+  MaintenanceAlreadyScheduled: 40,
+  MaintenanceNotScheduled: 41,
+  InvalidMaintenanceWindow: 42,
+  PayoutFailed: 43,
 } as const;
 
 /** Leaderboard contract error codes (`contracts/leaderboard/src/types.rs`). */
@@ -129,6 +133,9 @@ export const BACKEND_ESCROW_METHODS = {
   remove_token: ['token'],
   get_escrow_balance: ['match_id'],
   get_escrow_balance_by_token: ['match_id', 'token'],
+  schedule_maintenance: ['start_at', 'end_at'],
+  cancel_maintenance: [],
+  get_maintenance_window: [],
 } as const;
 
 export interface SubmitResultArgs {
@@ -189,6 +196,57 @@ export function serializeGetEscrowBalanceByTokenArgs(
   args: GetEscrowBalanceByTokenArgs,
 ): xdr.ScVal[] {
   return [nativeToScVal(BigInt(args.matchId), { type: 'u64' }), new Address(args.token).toScVal()];
+}
+
+export interface ScheduleMaintenanceArgs {
+  /** Unix timestamp (seconds) at which the contract should pause. */
+  startAt: number | bigint;
+  /** Unix timestamp (seconds) at which the contract should resume. */
+  endAt: number | bigint;
+}
+
+/** Arguments for `schedule_maintenance(start_at: u64, end_at: u64)`. */
+export function serializeScheduleMaintenanceArgs(args: ScheduleMaintenanceArgs): xdr.ScVal[] {
+  return [
+    nativeToScVal(BigInt(args.startAt), { type: 'u64' }),
+    nativeToScVal(BigInt(args.endAt), { type: 'u64' }),
+  ];
+}
+
+/** Arguments for `cancel_maintenance()`. */
+export function serializeCancelMaintenanceArgs(): xdr.ScVal[] {
+  return [];
+}
+
+/** Arguments for `get_maintenance_window()`. */
+export function serializeGetMaintenanceWindowArgs(): xdr.ScVal[] {
+  return [];
+}
+
+/** A scheduled maintenance window as returned by `get_maintenance_window`. */
+export interface MaintenanceWindow {
+  startAt: bigint;
+  endAt: bigint;
+}
+
+/**
+ * Decode the optional maintenance window returned by `get_maintenance_window`.
+ * Accepts either a raw `xdr.ScVal` or an already converted value (e.g. from a
+ * Soroban RPC `scValToNative` call). Returns `null` when no window is scheduled.
+ */
+export function decodeMaintenanceWindow(value: xdr.ScVal | unknown): MaintenanceWindow | null {
+  if (value === null || value === undefined) return null;
+  if (value instanceof xdr.ScVal && value.switch() === xdr.ScValType.scvVoid()) return null;
+  const entries = extractMapEntries(value);
+  if (entries.length === 0) return null;
+  const fields = new Map<string, unknown>();
+  for (const [key, val] of entries) {
+    fields.set(tokenKeyToString(key), val);
+  }
+  const startAt = fields.get('start_at');
+  const endAt = fields.get('end_at');
+  if (startAt === undefined || endAt === undefined) return null;
+  return { startAt: toBigInt(startAt), endAt: toBigInt(endAt) };
 }
 
 /**

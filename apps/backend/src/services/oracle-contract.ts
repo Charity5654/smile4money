@@ -13,6 +13,7 @@ import {
 } from "@stellar/stellar-sdk";
 import type { OracleSubmission } from "./oracle-submit.js";
 import { oracleMetrics, type OracleOperation } from "./oracle-metrics.js";
+import { logRejectedTransition } from "./state-transition-log.js";
 
 /** Cryptographic proof accompanying a result submission. */
 export interface OracleResultProof {
@@ -158,7 +159,7 @@ export class OracleContractTransport {
       const result = await this.server.getTransaction(sent.hash);
       if (result.status === rpc.Api.GetTransactionStatus.SUCCESS) return;
       if (result.status === rpc.Api.GetTransactionStatus.FAILED)
-        throw classifyContractFailure(result);
+        throw classifyContractFailure(result, submission, sent.hash);
       await this.wait(1000);
     }
     throw new Error("Oracle transaction confirmation pending");
@@ -168,8 +169,19 @@ export class OracleContractTransport {
 /** Map a failed transaction's result codes to a distinct, non-retryable error. */
 function classifyContractFailure(
   result: rpc.Api.GetFailedTransactionResponse,
+  submission?: OracleSubmission,
+  txHash?: string,
 ): Error {
   const codes = extractContractErrorCodes(result);
+  // #2524: say why the contract refused the state change.
+  logRejectedTransition({
+    operation: "submit_result",
+    matchId: submission?.matchId,
+    gameId: submission?.gameId,
+    errorCodes: codes,
+    toState: "Completed",
+    txHash,
+  });
   if (codes.includes("ReplayDetected"))
     return new OracleContractError(
       "ReplayDetected",

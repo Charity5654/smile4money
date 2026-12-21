@@ -9,7 +9,7 @@ import sqlite3 from 'sqlite3';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
-import type { CanonicalSettlementEvidence, CreateMatchPayload, isMatchState, MatchRecord, MatchStorePort } from './match-store.js';
+import type { CanonicalSettlementEvidence, CreateMatchPayload, isMatchState, MatchRecord, MatchStorePort, VerifiedMatchRecord } from './match-store.js';
 import type { MatchState, MatchStateChange, WebhookDelivery, WebhookSubscription } from './match-store.js';
 import type { MatchQueryFilters, MatchQueryPage, MatchStatistics } from './match-store.js';
 import { computeIdentityHash } from '../services/player-identity.js';
@@ -191,11 +191,24 @@ export class SqliteMatchStore implements MatchStorePort {
         }
 
         await applySqliteMigrations(db, SQLITE_SCHEMA_MIGRATIONS['match-store']);
+        // #2543 — Incremental match verification. Tracks matches the oracle has
+        // already verified so retries can skip redundant API calls. Created
+        // idempotently so existing databases pick it up on next start.
+        await runAsync(
+          db,
+          `CREATE TABLE IF NOT EXISTS verified_matches (
+             matchId INTEGER PRIMARY KEY,
+             gameId TEXT,
+             verifiedAt INTEGER NOT NULL,
+             source TEXT
+           )`,
+        );
         // #2133/#2134 — Supporting indexes for match search/filter and pagination.
         await runAsync(db, 'CREATE INDEX IF NOT EXISTS idx_matches_state ON matches(state)');
         await runAsync(db, 'CREATE INDEX IF NOT EXISTS idx_matches_stake ON matches(stakeAmount)');
         await runAsync(db, 'CREATE INDEX IF NOT EXISTS idx_matches_player1 ON matches(player1)');
         await runAsync(db, 'CREATE INDEX IF NOT EXISTS idx_matches_player2 ON matches(player2)');
+        await runAsync(db, 'CREATE INDEX IF NOT EXISTS idx_verified_matches_gameId ON verified_matches(gameId)');
         await runAsync(db, "DELETE FROM settlement_evidence WHERE evaluatedAt < datetime('now', '-30 days')");
         const row = await new Promise<{ nextId: number }>((resolve, reject) =>
           db.get('SELECT COALESCE(MAX(matchId), -1) + 1 AS nextId FROM matches', (error, result: { nextId: number } | undefined) =>
@@ -775,6 +788,68 @@ export class SqliteMatchStore implements MatchStorePort {
       })));
   }
 
+  /**
+   * #2543 — Record that a match has been verified by the oracle. Idempotent:
+   * re-marking an already-verified match keeps the original record.
+   */
+  async markMatchVerified(matchId: number, options?: { gameId?: string; source?: string }): Promise<VerifiedMatchRecord> {
+    const verifiedAt = Date.now();
+    await this.withConnection(
+      (db) =>
+        new Promise<void>((resolve, reject) => {
+          db.run(
+            `INSERT INTO verified_matches (matchId, gameId, verifiedAt, source)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(matchId) DO NOTHING`,
+            [matchId, options?.gameId ?? null, verifiedAt, options?.source ?? null],
+            (err: Error | null) => (err ? reject(err) : resolve()),
+          );
+        }),
+    );
+    const stored = await this.getVerifiedMatch(matchId);
+    return stored ?? { matchId, gameId: options?.gameId, verifiedAt, source: options?.source };
+  }
+
+  /**
+   * #2543 — Look up the persisted verification record for a match, if any.
+   */
+  async getVerifiedMatch(matchId: number): Promise<VerifiedMatchRecord | null> {
+    return this.withConnection(
+      (db) =>
+        new Promise((resolve, reject) => {
+          db.get(
+            'SELECT matchId, gameId, verifiedAt, source FROM verified_matches WHERE matchId = ?',
+            [matchId],
+            (err: Error | null, row: any) => {
+              if (err) {
+                reject(err);
+                return;
+              }
+              if (!row) {
+                resolve(null);
+                return;
+              }
+              resolve({
+                matchId: row.matchId,
+                gameId: row.gameId ?? undefined,
+                verifiedAt: row.verifiedAt,
+                source: row.source ?? undefined,
+              });
+            },
+          );
+        }),
+    );
+  }
+
+  /**
+   * #2543 — Whether the oracle has already verified this match. Used to skip
+   * redundant verification work on retry.
+   */
+  async isMatchVerified(matchId: number): Promise<boolean> {
+    const record = await this.getVerifiedMatch(matchId);
+    return record !== null;
+  }
+
   async count(): Promise<number> {
     return this.withConnection(
       (db) =>
@@ -792,6 +867,14 @@ export class SqliteMatchStore implements MatchStorePort {
       (db) =>
         new Promise<void>((resolve, reject) => {
           db.run('DELETE FROM matches', (err: Error | null) => (err ? reject(err) : resolve()));
+        }),
+    ).catch(() => {
+      /* best-effort clear */
+    });
+    this.withConnection(
+      (db) =>
+        new Promise<void>((resolve, reject) => {
+          db.run('DELETE FROM verified_matches', (err: Error | null) => (err ? reject(err) : resolve()));
         }),
     ).catch(() => {
       /* best-effort clear */

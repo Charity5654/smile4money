@@ -11,6 +11,7 @@ import {
   checkHttpStatus,
   providerGet,
 } from './provider-validation.js';
+import { currentLichessToken, reportLichessTokenRejected } from './lichess-token.js';
 
 /** Maps to the on-chain MatchResult enum. */
 export type MatchResult = 'Player1Wins' | 'Player2Wins' | 'Draw';
@@ -94,10 +95,10 @@ function sleep(ms: number): Promise<void> {
  * - Maps winner field to MatchResult (Player1 = white, Player2 = black).
  */
 export async function fetchLichessResult(gameId: string): Promise<NormalizedGameResult> {
-  const token = process.env.LICHESS_API_TOKEN;
   const url = `https://lichess.org/game/export/${encodeURIComponent(gameId)}`;
 
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+    const token = currentLichessToken();
     const response = await providerGet(url, {
       headers: {
         Accept: 'application/json',
@@ -120,6 +121,13 @@ export async function fetchLichessResult(gameId: string): Promise<NormalizedGame
 
     if (response.status === 404) {
       throw new GameNotFoundError(gameId);
+    }
+
+    // #2529: an expired or revoked token gets 401. Rotate to the next token
+    // (or go unauthenticated) and retry instead of failing every fetch.
+    if (response.status === 401 && token) {
+      reportLichessTokenRejected(token, 401);
+      if (attempt < MAX_RETRIES) continue;
     }
 
     // Shared status handling so Lichess and Chess.com fail identically.
@@ -160,10 +168,18 @@ export async function fetchLichessResult(gameId: string): Promise<NormalizedGame
         'Lichess payload has non-numeric lastMoveAt',
         evidence,
       );
+    const isCancelled = data.status === 'aborted';
     const isTerminal = TERMINAL_STATUSES.has(data.status);
     const active = data.status === 'started' || data.status === 'created';
     let result: MatchResult | null = null;
-    if (isTerminal) {
+    if (isCancelled) {
+      if (data.winner !== undefined) {
+        throw new AmbiguousEvidenceError(
+          'Aborted game unexpectedly has a winner',
+          evidence,
+        );
+      }
+    } else if (isTerminal) {
       if (data.winner === 'white') result = 'Player1Wins';
       else if (data.winner === 'black') result = 'Player2Wins';
       else if (
@@ -201,7 +217,7 @@ export async function fetchLichessResult(gameId: string): Promise<NormalizedGame
         'Lichess payload missing player information',
         evidence,
       );
-    return normalizeResult(
+    const normalized = normalizeResult(
       data.id,
       data.players?.white?.user?.name,
       data.players?.black?.user?.name,
@@ -210,6 +226,7 @@ export async function fetchLichessResult(gameId: string): Promise<NormalizedGame
       'milliseconds',
       evidence,
     );
+    return isCancelled ? { ...normalized, status: 'cancelled' } : normalized;
   }
 
   // Unreachable: the loop above always returns or throws.

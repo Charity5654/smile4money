@@ -12,13 +12,9 @@ A Soroban smart contract that records verified chess match results on-chain. It 
 - [Types](#types)
   - [MatchResult](#matchresult)
   - [ResultEntry](#resultentry)
-  - [ResultCandidate](#resultcandidate)
 - [Errors](#errors)
 - [Public Functions](#public-functions)
   - [initialize](#initialize)
-  - [configure_oracle_pool](#configure_oracle_pool)
-  - [get_oracle_pool](#get_oracle_pool)
-  - [get_oracle_quorum](#get_oracle_quorum)
   - [submit_result](#submit_result)
   - [get_result](#get_result)
   - [has_result](#has_result)
@@ -30,14 +26,14 @@ A Soroban smart contract that records verified chess match results on-chain. It 
 
 ## Overview
 
-The oracle contract is an append-only result registry. Authorized oracle addresses independently vote on match outcomes; a result is stored only after the configured quorum agrees. Once stored, it is immutable.
+The oracle contract is a simple, append-only result registry. The off-chain oracle service is the only entity that can write to it. Once a result is stored it is immutable — no update or deletion is possible.
 
 ```
-Oracle Pool
+Off-chain Oracle Service
         │
-        │  matching submit_result votes
+        │  submit_result(match_id, game_id, result)
         ▼
-  Oracle Contract  ── quorum reached ──► stores ResultEntry + event
+  Oracle Contract  ──── stores ResultEntry ────► on-chain event
         │
         │  (oracle service then calls escrow)
         ▼
@@ -52,14 +48,11 @@ Oracle Pool
 
 ## Authorization Model
 
-The contract separates the **admin** from the **oracle pool**. The admin configures pool membership and a quorum; each pool member independently authorizes one result vote.
+The oracle contract uses a single **admin** address as its trust anchor. This admin is the keypair controlled by the off-chain oracle service.
 
 - `initialize` sets the admin once and permanently.
-- The initial pool contains the admin with a quorum of one, preserving single-oracle behavior until configured otherwise.
-- `configure_oracle_pool` requires admin authorization, unique pool members, and a quorum between one and the pool size.
-- `submit_result` requires authorization from a configured oracle. Only matching votes count; a result is stored once the configured quorum is reached.
-- Changing the pool increments its version, so votes from a previous configuration cannot contribute to a new quorum.
-- The admin can be transferred through the contract's two-step propose/accept flow.
+- `submit_result` requires `admin.require_auth()` — only a transaction signed by the admin key is accepted.
+- There is no admin rotation function on the oracle contract itself. If the admin key needs to change, a new oracle contract must be deployed and the escrow contract's oracle address updated via `escrow.update_oracle()`.
 - All other functions (`get_result`, `has_result`) are read-only and require no authorization.
 
 ```
@@ -67,11 +60,11 @@ The contract separates the **admin** from the **oracle pool**. The admin configu
                 │  Off-chain Service  │
                 │  (holds admin key)  │
                 └──────────┬──────────┘
-                           │ configures pool and quorum
+                           │ signs submit_result tx
                            ▼
                 ┌─────────────────────┐
                 │   Oracle Contract   │
-                │  quorum of votes    │
+                │  admin.require_auth │
                 └──────────┬──────────┘
                            │ result stored
                            ▼
@@ -101,8 +94,8 @@ The oracle and escrow contracts are separate deployments that work in sequence. 
 3. Oracle service polls chess platform API until game is finished
         │
         ▼
-4. Each configured oracle submits submit_result(caller, match_id, game_id, MatchResult, nonce, timestamp)
-        │  matching votes reach quorum; emits ("oracle", "result")
+4. oracle_contract.submit_result(match_id, game_id, MatchResult)
+        │  stores result on-chain, emits ("oracle", "result")
         ▼
 5. escrow_contract.submit_result(match_id, game_id, Winner, oracle_address)
         │  verifies oracle address, verifies game_id, executes payout
@@ -153,44 +146,17 @@ The outcome of a chess game as determined by the off-chain oracle service.
 pub struct ResultEntry {
     pub game_id: String,
     pub result: MatchResult,
-    pub submitted_ledger: u32,
-    pub nonce: u64,
-    pub submitted_at: u64,
-    pub submitted_by: Address,
 }
 ```
 
-The value stored on-chain for each finalized match result, including the last vote's ledger, nonce, timestamp, and oracle address.
-
-### ResultCandidate
-
-```rust
-pub struct ResultCandidate {
-    pub game_id: String,
-    pub result: MatchResult,
-    pub vote_count: u32,
-}
-```
-
-An in-progress candidate and its count of matching votes.
+The value stored on-chain for each match result. `game_id` is stored alongside the result so callers can verify which game the result corresponds to.
 
 ---
 
 ## Errors
 
-| Code | Name | Description |
-|------|------|-------------|
-| 2 | `AlreadySubmitted` | A result has already been stored for this `match_id` |
-| 3 | `ResultNotFound` | No result exists for the given `match_id` |
-| 4 | `Unauthorized` | Caller is not an authorized oracle or admin |
-| 7 | `AlreadyInitialized` | Contract has already been initialized |
-| 11 | `InvalidGameId` | `game_id` is invalid or exceeds the 64-byte maximum length |
-| 25 | `ReplayDetected` | The nonce was already used for this match and oracle |
-| 26 | `InvalidTimestamp` | Timestamp is outside the match-creation-to-ledger window |
-| 27 | `MatchAlreadyCompleted` | The match result is final |
-| 31 | `InvalidOraclePool` | Pool is empty, oversized, or contains duplicate addresses |
-| 32 | `InvalidQuorum` | Quorum is outside 1..=pool size |
-| 33 | `OracleAlreadyVoted` | This oracle already voted for this match |
+The complete, current list of error codes and their meanings is maintained in
+the [API reference](../../docs/api-reference.md#oracle-contract-errors).
 
 ---
 
@@ -208,7 +174,7 @@ pub fn initialize(env: Env, admin: Address) -> Result<(), Error>
 
 | Name | Type | Description |
 |------|------|-------------|
-| `admin` | `Address` | Admin address authorized to configure the oracle pool |
+| `admin` | `Address` | The oracle service address; the only address authorized to call `submit_result` |
 
 **Returns** `Ok(())` on success.
 
@@ -238,17 +204,14 @@ client.initialize(&admin_address);
 
 ### `submit_result`
 
-Submits one independently authorized vote for a match. The contract stores the result only when matching votes meet the configured quorum. Each oracle can vote once per match and pool version.
+Records a verified match result on-chain. Only the registered admin can call this. Each `match_id` can only have one result — submissions are immutable.
 
 ```rust
 pub fn submit_result(
     env: Env,
-    caller: Address,
     match_id: u64,
     game_id: String,
     result: MatchResult,
-    nonce: u64,
-    timestamp: u64,
 ) -> Result<(), Error>
 ```
 
@@ -256,32 +219,27 @@ pub fn submit_result(
 
 | Name | Type | Description |
 |------|------|-------------|
-| `caller` | `Address` | The configured oracle authorizing this vote |
 | `match_id` | `u64` | The escrow match ID this result corresponds to |
 | `game_id` | `String` | The chess platform game identifier (max 64 bytes) |
 | `result` | `MatchResult` | The game outcome: `Player1Wins`, `Player2Wins`, or `Draw` |
-| `nonce` | `u64` | Per-oracle replay-protection nonce |
-| `timestamp` | `u64` | Result timestamp, after match creation and no later than ledger time |
 
 **Returns** `Ok(())` on success.
 
 **Authorization**
 
-Requires `caller.require_auth()` and membership in the configured pool. Until the quorum is reached, `has_result` remains false and `get_result` returns `ResultNotFound`.
+Requires the admin address to authorize the transaction (`admin.require_auth()`). Any other caller receives `Unauthorized`.
 
 **Errors**
 
 | Error | Condition |
 |-------|-----------|
-| `Unauthorized` | Caller is not in the configured oracle pool |
+| `Unauthorized` | Caller is not the registered admin |
 | `InvalidGameId` | `game_id` length exceeds 64 bytes |
 | `AlreadySubmitted` | A result already exists for this `match_id` |
-| `OracleAlreadyVoted` | This oracle already voted for this match |
-| `InvalidTimestamp` | The timestamp is outside the match's valid time window |
 
 **Storage**
 
-Stores each vote until quorum, then stores an immutable `ResultEntry` keyed by `DataKey::Result(match_id)` in persistent storage with a TTL of ~30 days (518,400 ledgers).
+Stores a `ResultEntry { game_id, result }` keyed by `DataKey::Result(match_id)` in persistent storage with a TTL of ~30 days (518,400 ledgers).
 
 **Events**
 
@@ -292,22 +250,16 @@ Emits `("oracle", "result")` with data `(match_id, result)`.
 ```bash
 stellar contract invoke --id $ORACLE_CONTRACT_ID \
   -- submit_result \
-  --caller $ORACLE_ADDRESS \
   --match_id 0 \
   --game_id "lichess-game-abc123" \
-  --result '{"Player1Wins": {}}' \
-  --nonce 1 \
-  --timestamp $RESULT_TIMESTAMP
+  --result '{"Player1Wins": {}}'
 ```
 
 ```rust
 client.submit_result(
-    &oracle_address,
     &match_id,
     &String::from_str(&env, "lichess-game-abc123"),
     &MatchResult::Player1Wins,
-    &nonce,
-    &timestamp,
 );
 ```
 
@@ -355,40 +307,6 @@ let entry = client.get_result(&match_id);
 
 ---
 
-### `configure_oracle_pool`
-
-Sets the authorized oracle addresses and the number of matching votes required to finalize a result. The pool must contain 1-50 unique addresses, and `quorum` must be between one and the pool size.
-
-```rust
-pub fn configure_oracle_pool(
-    env: Env,
-    oracles: Vec<Address>,
-    quorum: u32,
-) -> Result<(), Error>
-```
-
-Only the admin may configure the pool. Reconfiguring it invalidates votes cast under the prior pool version.
-
----
-
-### `get_oracle_pool`
-
-Returns the currently authorized oracle addresses.
-
-```rust
-pub fn get_oracle_pool(env: Env) -> Vec<Address>
-```
-
-### `get_oracle_quorum`
-
-Returns the number of matching votes required to finalize a result.
-
-```rust
-pub fn get_oracle_quorum(env: Env) -> u32
-```
-
----
-
 ### `has_result`
 
 Returns whether a result has been submitted for a given match ID. Useful for checking before calling `get_result`.
@@ -430,8 +348,6 @@ if client.has_result(&match_id) {
 | Topics | Data | Emitted By |
 |--------|------|------------|
 | `("oracle", "init")` | `admin: Address` | `initialize` |
-| `("oracle", "pool_set")` | `(oracles, quorum, version)` | `configure_oracle_pool` |
-| `("oracle", "vote")` | `(match_id, oracle, vote_count, quorum)` | `submit_result` |
 | `("oracle", "result")` | `(match_id: u64, result: MatchResult)` | `submit_result` |
 
 These events are consumed by the off-chain oracle service and any indexers monitoring the contract.
@@ -442,12 +358,7 @@ These events are consumed by the off-chain oracle service and any indexers monit
 
 | Key | Type | Storage | TTL | Description |
 |-----|------|---------|-----|-------------|
-| `DataKey::InstanceState` | `InstanceState` | Instance | Contract lifetime | Admin address and total finalized result count |
-| `DataKey::OraclePool` | `Vec<Address>` | Instance | Contract lifetime | Authorized oracle members |
-| `DataKey::OracleQuorum` | `u32` | Instance | Contract lifetime | Matching votes required to finalize a result |
-| `DataKey::OracleSetVersion` | `u32` | Instance | Contract lifetime | Isolates votes after pool reconfiguration |
-| `DataKey::PendingResult(match_id, version)` | `Vec<ResultCandidate>` | Persistent | ~30 days | Candidate results and their independent vote counts |
-| `DataKey::OracleVote(match_id, version, oracle)` | `bool` | Persistent | ~30 days | Prevents an oracle from voting twice |
+| `DataKey::InstanceState` | `InstanceState` | Instance | Contract lifetime | The authorized oracle service address and total result count, loaded together on submission |
 | `DataKey::Result(match_id)` | `ResultEntry` | Persistent | ~30 days (518,400 ledgers) | Stored result per match |
 
 Persistent entries have their TTL refreshed to 518,400 ledgers on every write to prevent expiry during an active match window.
@@ -457,8 +368,7 @@ Persistent entries have their TTL refreshed to 518,400 ledgers on every write to
 ## Security Notes
 
 - **Immutable results**: Once a result is submitted for a `match_id`, it cannot be overwritten or deleted. `AlreadySubmitted` is returned on any duplicate attempt.
-- **Configurable quorum**: One oracle vote cannot finalize a result when the configured quorum is greater than one. Duplicate members and votes are rejected; differing candidates are tallied separately so a dissenting vote cannot block a majority.
-- **Pool-versioned votes**: Votes from a previous oracle configuration cannot be combined with votes under a newly configured pool.
+- **Single admin**: Only the admin address set at initialization can submit results. There is no multi-sig or rotation mechanism on this contract — key management is the responsibility of the off-chain oracle service.
 - **Independent from escrow**: The oracle contract only stores results. It does not hold funds and has no access to the escrow contract. A compromised oracle contract cannot directly move funds.
 - **Escrow re-verifies**: The escrow contract independently checks that `caller == stored oracle address` before executing any payout. The oracle contract record is supplementary — the escrow's own authorization is the final gate.
 - **game_id binding**: The `game_id` is stored in the `ResultEntry` and must match the escrow match's `game_id` when the oracle service calls `escrow.submit_result`. This prevents a result for one game being applied to a different match.

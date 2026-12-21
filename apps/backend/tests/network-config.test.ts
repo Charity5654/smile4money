@@ -26,6 +26,12 @@ describe("resolveNetworkConfig", () => {
     expect(r.networkPassphrase).toBe(NETWORKS.mainnet.networkPassphrase);
   });
 
+  it("accepts NETWORK as an alias for selecting testnet features", () => {
+    const r = resolveNetworkConfig({ NETWORK: "testnet" });
+    expect(r.network).toBe("testnet");
+    expect(r.rpcUrl).toBe(NETWORKS.testnet.rpcUrl);
+  });
+
   it("accepts a private RPC node for the same network", () => {
     const r = resolveNetworkConfig({
       STELLAR_NETWORK: "mainnet",
@@ -51,6 +57,11 @@ describe("resolveNetworkConfig", () => {
       "an unknown network",
       { STELLAR_NETWORK: "moonnet" },
       /Unknown Stellar network "moonnet"/,
+    ],
+    [
+      "conflicting network variables",
+      { NETWORK: "testnet", STELLAR_NETWORK: "mainnet" },
+      /NETWORK=testnet conflicts with STELLAR_NETWORK=mainnet/,
     ],
     [
       "mainnet pointed at the testnet RPC",
