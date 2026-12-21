@@ -11,6 +11,7 @@ export interface MatchRecord {
   token?: string;
   gameId?: string;
   platform?: string;
+  timeControl?: string; // 'bullet', 'blitz', 'rapid', 'classical'
   state?: string;
   status?: string;
   winner?: string;
@@ -46,6 +47,7 @@ const matchSchema = new Schema<MatchRecord>(
     token: { type: String },
     gameId: { type: String },
     platform: { type: String },
+    timeControl: { type: String, enum: ['bullet', 'blitz', 'rapid', 'classical'], index: true },
     state: { type: String },
     status: { type: String },
     winner: { type: String },

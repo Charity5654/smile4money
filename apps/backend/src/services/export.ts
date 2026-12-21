@@ -13,6 +13,7 @@ export const CSV_COLUMNS = [
   'token',
   'gameId',
   'platform',
+  'timeControl',
   'state',
   'status',
   'winner',
@@ -146,6 +147,9 @@ export function buildMatchFilter(address: string, query: QueryParams): Record<st
 
   const platform = asStringList(queryValue(query, ['platform']), true);
   if (platform.length) filter.platform = equalsAny(platform);
+
+  const timeControl = asStringList(queryValue(query, ['timeControl', 'time_control', 'speed']), true);
+  if (timeControl.length) filter.timeControl = equalsAny(timeControl);
 
   const gameId = asStringList(queryValue(query, ['gameId', 'game_id']));
   if (gameId.length) filter.gameId = equalsAny(gameId);

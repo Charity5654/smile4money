@@ -4,6 +4,7 @@ export interface MatchInput {
   token: string;
   gameId: string;
   platform: string;
+  timeControl?: string;
 }
 
 export interface ValidationIssue {
@@ -16,12 +17,13 @@ export type ValidationResult =
   | { ok: false; errors: ValidationIssue[] };
 
 const ALLOWED_PLATFORMS = ['lichess', 'chessdotcom', 'chess.com'];
+const ALLOWED_TIME_CONTROLS = ['bullet', 'blitz', 'rapid', 'classical'];
 const GAME_ID_PATTERN = /^[A-Za-z0-9._-]+$/;
 
 export function validateMatchInput(input: unknown, address: string): ValidationResult {
   const body = (input ?? {}) as Record<string, unknown>;
   const errors: ValidationIssue[] = [];
-  const { player2, stakeAmount, token, gameId, platform } = body;
+  const { player2, stakeAmount, token, gameId, platform, timeControl } = body;
 
   if (typeof player2 !== 'string' || !player2.trim()) {
     errors.push({ field: 'player2', message: 'player2 is required' });
@@ -48,6 +50,9 @@ export function validateMatchInput(input: unknown, address: string): ValidationR
   if (typeof player2 === 'string' && player2 === address) {
     errors.push({ field: 'player2', message: 'A player cannot create a match against themselves' });
   }
+  if (timeControl !== undefined && (typeof timeControl !== 'string' || !ALLOWED_TIME_CONTROLS.includes(timeControl))) {
+    errors.push({ field: 'timeControl', message: 'timeControl must be bullet, blitz, rapid, or classical' });
+  }
 
   if (errors.length) return { ok: false, errors };
 
@@ -59,6 +64,7 @@ export function validateMatchInput(input: unknown, address: string): ValidationR
       token: token as string,
       gameId: gameId as string,
       platform: (platform as string).toLowerCase(),
+      timeControl: timeControl ? (timeControl as string) : undefined,
     },
   };
 }

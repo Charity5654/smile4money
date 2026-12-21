@@ -101,7 +101,7 @@ async function createMatch(req: Request, res: Response): Promise<void> {
       res.status(400).json({ error: result.errors[0].message, errors: result.errors });
       return;
     }
-    const { player2, stakeAmount, token, gameId, platform } = result.value;
+    const { player2, stakeAmount, token, gameId, platform, timeControl } = result.value;
 
     if (await Match.exists({ gameId })) {
       res.status(409).json({ error: 'A match with this gameId already exists' });
@@ -117,6 +117,7 @@ async function createMatch(req: Request, res: Response): Promise<void> {
       token,
       gameId,
       platform,
+      timeControl,
       state: 'Pending',
     });
 
