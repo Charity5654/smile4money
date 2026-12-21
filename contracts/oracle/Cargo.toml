@@ -12,3 +12,5 @@ smile4money-common = { workspace = true }
 
 [dev-dependencies]
 soroban-sdk = { workspace = true, features = ["testutils"] }
+# Cross-contract oracle -> escrow integration tests (tests/oracle_escrow_integration.rs).
+smile4money-escrow = { path = "../escrow" }
