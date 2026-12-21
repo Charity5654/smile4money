@@ -23,6 +23,15 @@ pub struct ResultEntry {
     pub submitted_ledger: u32,
     pub nonce: u64,
     pub submitted_at: u64,
+    pub submitted_by: Address,
+}
+
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct ResultCandidate {
+    pub game_id: String,
+    pub result: MatchResult,
+    pub vote_count: u32,
 }
 
 #[contracttype]
@@ -42,4 +51,14 @@ pub enum DataKey {
     Nonce(u64), // keyed by match_id, last accepted nonce for replay protection
     UsedNonce(Address, u64), // keyed by submitter and nonce, replay protection
     MatchStatus(u64), // keyed by match_id, finality flag
+    MatchCompleted(u64),
+    NonceUsed(u64, Address, u64),
+    ProviderKey,
+    PrimaryOracle,
+    FallbackOracles,
+    OraclePool,
+    OracleQuorum,
+    OracleSetVersion,
+    PendingResult(u64, u32),
+    OracleVote(u64, u32, Address),
 }

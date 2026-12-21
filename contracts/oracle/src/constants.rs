@@ -50,3 +50,6 @@ pub const MAX_RESULT_NONCE_LEN: u32 = 64;
 /// **Source:** policy decided by this repository to ensure nonces carry
 /// enough entropy to be meaningful.
 pub const MIN_RESULT_NONCE_LEN: u32 = 1;
+
+/// Maximum number of independent oracle addresses in one configured pool.
+pub const MAX_ORACLE_POOL_SIZE: u32 = 50;

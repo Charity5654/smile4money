@@ -33,6 +33,7 @@ export const EVIDENCE_HASH_ALGORITHM = "sha256" as const;
 
 export interface EvidenceDeps {
   findMatch(gameId: string): Promise<MatchRecord | null>;
+  findMatchById(matchId: number): Promise<MatchRecord | null>;
   listDlqEntries(): Promise<DlqEntry[]>;
   /** Re-fetch the provider result. Optional: support may run offline. */
   fetchProviderResult?(match: MatchRecord): Promise<GameResult>;
@@ -298,6 +299,7 @@ export async function buildEvidenceBundle(
       `gameId ${gameId} belongs to match ${match.matchId}, not ${matchId}`,
     );
   }
+  const now = deps.now?.() ?? new Date();
 
   let lookup: EvidenceBundle["provider"]["lookup"] = { status: "skipped" };
   if (deps.fetchProviderResult) {

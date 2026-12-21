@@ -7,6 +7,20 @@ import {
 } from "../../src/store/sqlite-migrations.js";
 import { SQLITE_SCHEMA_MIGRATIONS } from "../../src/store/sqlite-schema-migrations.js";
 
+function getSchemaObjects(
+  db: sqlite3.Database,
+): Promise<Array<{ type: string; name: string; sql: string | null }>> {
+  return new Promise((resolve, reject) =>
+    db.all(
+      `SELECT type, name, sql FROM sqlite_master
+       WHERE name NOT LIKE 'sqlite_%' AND name != 'schema_version'
+       ORDER BY type, name`,
+      (error, rows: Array<{ type: string; name: string; sql: string | null }>) =>
+        error ? reject(error) : resolve(rows),
+    ),
+  );
+}
+
 describe("SQLite schema migrations", () => {
   let db: sqlite3.Database | undefined;
 
@@ -63,6 +77,43 @@ describe("SQLite schema migrations", () => {
     );
   });
 
+  it("keeps a migration and its schema intact when rollback fails partway through", async () => {
+    db = new sqlite3.Database(":memory:");
+    const migrations = [
+      {
+        version: 1,
+        name: "create-rollback-fixture",
+        statements: [
+          "CREATE TABLE rollback_fixture (id INTEGER PRIMARY KEY)",
+          "CREATE INDEX idx_rollback_fixture_id ON rollback_fixture(id)",
+        ],
+        down: [
+          "DROP TABLE missing_rollback_table",
+          "DROP INDEX idx_rollback_fixture_id",
+        ],
+      },
+    ];
+    await applySqliteMigrations(db, migrations);
+
+    await expect(rollbackSqliteMigrations(db, migrations, 0)).rejects.toThrow(
+      "no such table: missing_rollback_table",
+    );
+
+    expect(await getSchemaObjects(db)).toEqual([
+      {
+        type: "index",
+        name: "idx_rollback_fixture_id",
+        sql: "CREATE INDEX idx_rollback_fixture_id ON rollback_fixture(id)",
+      },
+      {
+        type: "table",
+        name: "rollback_fixture",
+        sql: "CREATE TABLE rollback_fixture (id INTEGER PRIMARY KEY)",
+      },
+    ]);
+    await expect(getCurrentSchemaVersion(db)).resolves.toBe(1);
+  });
+
   it("makes oracle decisions append-only and prevents rolling back that protection", async () => {
     db = new sqlite3.Database(":memory:");
     const migrations = SQLITE_SCHEMA_MIGRATIONS["oracle-evidence"];
@@ -104,10 +155,15 @@ describe("SQLite schema migrations", () => {
       try {
         const applied = await applySqliteMigrations(database, migrations);
         expect(applied.currentVersion).toBe(migrations.length);
+        const schemaAfterApply = await getSchemaObjects(database);
         if (migrations.some((migration) => !migration.down?.length)) {
           await expect(
             rollbackSqliteMigrations(database, migrations, 0),
           ).rejects.toThrow("has no down statements to roll back");
+          expect(await getSchemaObjects(database)).toEqual(schemaAfterApply);
+          await expect(getCurrentSchemaVersion(database)).resolves.toBe(
+            migrations.length,
+          );
           continue;
         }
         const rolledBack = await rollbackSqliteMigrations(
@@ -117,6 +173,7 @@ describe("SQLite schema migrations", () => {
         );
         expect(rolledBack.currentVersion).toBe(0);
         expect(rolledBack.rolledBackMigrations).toHaveLength(migrations.length);
+        expect(await getSchemaObjects(database)).toEqual([]);
       } finally {
         await new Promise<void>((resolve, reject) =>
           database.close((error) => (error ? reject(error) : resolve())),
@@ -127,7 +184,7 @@ describe("SQLite schema migrations", () => {
 
   it("applies and rolls back the credential store migration set", async () => {
     db = new sqlite3.Database(":memory:");
-    const migrations = SQLITE_SCHEMA_MIGRATIONS["api-credentials"];
+    const migrations = SQLITE_SCHEMA_MIGRATIONS.credentials;
 
     const applied = await applySqliteMigrations(db, migrations);
     expect(applied.currentVersion).toBe(migrations.length);
@@ -158,7 +215,7 @@ describe("SQLite schema migrations", () => {
     expect(droppedTable).toBeUndefined();
   });
 
-  it("adds and rolls back the dispute window columns on matches", async () => {
+  it("adds and rolls back the cancellation reason column on matches", async () => {
     db = new sqlite3.Database(":memory:");
     const migrations = SQLITE_SCHEMA_MIGRATIONS["match-store"];
     await applySqliteMigrations(db, migrations);
@@ -172,8 +229,7 @@ describe("SQLite schema migrations", () => {
         ),
     );
     const columnNames = columns.map((column) => column.name);
-    expect(columnNames).toContain("resultSubmittedAt");
-    expect(columnNames).toContain("disputeWindowEndsAt");
+    expect(columnNames).toContain("cancellationReason");
 
     const rolledBack = await rollbackSqliteMigrations(
       db,
@@ -193,31 +249,7 @@ describe("SQLite schema migrations", () => {
     const rolledBackColumnNames = columnsAfterRollback.map(
       (column) => column.name,
     );
-    expect(rolledBackColumnNames).not.toContain("resultSubmittedAt");
-    expect(rolledBackColumnNames).not.toContain("disputeWindowEndsAt");
-  });
-
-  it("applies and rolls back the cancellation reason migration", async () => {
-    db = new sqlite3.Database(":memory:");
-    const migrations = SQLITE_SCHEMA_MIGRATIONS["match-cancellation-reason"];
-    const applied = await applySqliteMigrations(db, migrations);
-    expect(applied.currentVersion).toBe(migrations.length);
-    await expect(getCurrentSchemaVersion(db)).resolves.toBe(migrations.length);
-
-    const columns = await new Promise<Array<{ name: string }>>(
-      (resolve, reject) =>
-        db!.all(
-          "PRAGMA table_info(matches)",
-          (error, rows: Array<{ name: string }>) =>
-            error ? reject(error) : resolve(rows),
-        ),
-    );
-    expect(columns.map((column) => column.name)).toContain("cancellationReason");
-
-    const rolledBack = await rollbackSqliteMigrations(db, migrations, 0);
-    expect(rolledBack.currentVersion).toBe(0);
-    expect(rolledBack.rolledBackMigrations).toHaveLength(migrations.length);
-    await expect(getCurrentSchemaVersion(db)).resolves.toBe(0);
+    expect(rolledBackColumnNames).not.toContain("cancellationReason");
   });
 
   it("adds and backfills the provider column in settlement evidence", async () => {

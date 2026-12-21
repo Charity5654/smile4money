@@ -1,5 +1,4 @@
 import { Router } from 'express';
-import { authenticate } from '../middleware/auth.js';
 import { ErrorCode, errorEnvelope } from '../errors/errorResponse.js';
 import {
   buildEvidenceBundle,
@@ -15,6 +14,7 @@ async function getEvidenceDeps(): Promise<EvidenceDeps> {
   ]);
   return {
     findMatch: (gameId) => matchStore.findByGameId(gameId),
+    findMatchById: (matchId) => matchStore.findByMatchId(matchId),
     listDlqEntries: queue.listDlqEntries,
     fetchProviderResult: async (match: MatchRecord) => {
       if (match.platform === 'lichess') {
@@ -41,42 +41,44 @@ async function getEvidenceDeps(): Promise<EvidenceDeps> {
 
 export function createOracleEvidenceRouter(deps?: EvidenceDeps) {
   const router = Router();
-  router.use(authenticate);
-  router.use((req, res, next) => {
-    const operators = (process.env.ORACLE_ADMIN_ADDRESSES ?? '')
-      .split(',')
-      .map((address) => address.trim().toLowerCase())
-      .filter(Boolean);
-    if (!req.address || !operators.includes(req.address.toLowerCase())) {
-      return res
-        .status(403)
-        .json(
-          errorEnvelope(
-            ErrorCode.FORBIDDEN,
-            'Administrator access is required.',
-          ),
-        );
-    }
-    next();
-  });
 
-  router.get('/', async (req, res, next) => {
-    const gameId = req.query.game_id;
-    if (typeof gameId !== 'string' || gameId.trim().length === 0) {
+  router.get('/:matchId', async (req, res, next) => {
+    const matchIdText = req.params.matchId;
+    if (!/^\d+$/.test(matchIdText)) {
       return res
         .status(400)
         .json(
           errorEnvelope(
             ErrorCode.VALIDATION_ERROR,
-            'game_id must be a non-empty string',
+            'matchId must be a non-negative integer',
+          ),
+        );
+    }
+    const matchId = Number(matchIdText);
+    if (!Number.isSafeInteger(matchId)) {
+      return res
+        .status(400)
+        .json(
+          errorEnvelope(
+            ErrorCode.VALIDATION_ERROR,
+            'matchId must be a non-negative integer',
           ),
         );
     }
 
     try {
+      const evidenceDeps = deps ?? (await getEvidenceDeps());
+      const match = await evidenceDeps.findMatchById(matchId);
+      if (!match) {
+        return res
+          .status(404)
+          .json(
+            errorEnvelope(ErrorCode.NOT_FOUND, 'Evidence could not be found.'),
+          );
+      }
       const evidence = await buildEvidenceBundle(
-        gameId.trim(),
-        deps ?? (await getEvidenceDeps()),
+        match.gameId,
+        evidenceDeps,
       );
       return res.json(evidence);
     } catch (error) {

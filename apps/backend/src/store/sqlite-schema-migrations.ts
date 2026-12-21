@@ -86,6 +86,30 @@ export const SQLITE_SCHEMA_MIGRATIONS: Record<string, SqliteMigration[]> = {
       ],
       down: ["ALTER TABLE matches DROP COLUMN cancellationReason"],
     },
+    {
+      version: 6,
+      name: "create-append-only-admin-audit",
+      statements: [
+        `CREATE TABLE IF NOT EXISTS admin_action_audit (
+          auditIndex INTEGER PRIMARY KEY,
+          action TEXT NOT NULL,
+          caller TEXT NOT NULL,
+          ledger INTEGER NOT NULL,
+          timestamp INTEGER NOT NULL,
+          params TEXT NOT NULL
+        )`,
+        `CREATE TRIGGER IF NOT EXISTS admin_action_audit_no_update
+          BEFORE UPDATE ON admin_action_audit
+          BEGIN
+            SELECT RAISE(ABORT, 'admin audit entries are immutable');
+          END`,
+        `CREATE TRIGGER IF NOT EXISTS admin_action_audit_no_delete
+          BEFORE DELETE ON admin_action_audit
+          BEGIN
+            SELECT RAISE(ABORT, 'admin audit entries are immutable');
+          END`,
+      ],
+    },
   ],
   "oracle-queue": [
     {

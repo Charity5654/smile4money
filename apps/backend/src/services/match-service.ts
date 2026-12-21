@@ -12,7 +12,7 @@ import { GameNotFoundError } from '../fetchers/lichess.js';
 import { getCachedProviderGameResult } from './game-validation-cache.js';
 import type { MatchRecord } from '../store/match-store.js';
 import type { MatchStorePort, MatchStatistics } from '../store/match-store.js';
-import { errorToHttpStatus, ValidationError, ConflictError } from '../errors/errorToHttpStatus.js';
+import { errorToHttpStatus, ValidationError, ConflictError, NotFoundError } from '../errors/errorToHttpStatus.js';
 import { logger } from '../utils/logger.js';
 import { isMatchState } from '../types/match-state.js';
 
@@ -20,6 +20,53 @@ import { isMatchState } from '../types/match-state.js';
 export const MIN_STAKE = 1;
 export const MAX_STAKE = 10_000_000_000_000;
 export const MAX_GAME_ID_LEN = 64;
+
+/**
+ * Environment variable holding a comma-separated list of pre-approved
+ * custodial wallet addresses (e.g. Ledger custody services). Addresses in
+ * this allowlist are exempt from private-key/signature requirements.
+ */
+export const CUSTODIAL_WALLET_ALLOWLIST_ENV = 'CUSTODIAL_WALLET_ALLOWLIST';
+
+/**
+ * Parse the configured custodial wallet allowlist into a normalized set of
+ * lowercase addresses. Unset or empty values yield an empty set.
+ */
+export function getCustodialWalletAllowlist(): Set<string> {
+  const raw = process.env[CUSTODIAL_WALLET_ALLOWLIST_ENV];
+  if (!raw || raw.trim() === '') {
+    return new Set();
+  }
+  return new Set(
+    raw
+      .split(',')
+      .map((entry) => entry.trim().toLowerCase())
+      .filter((entry) => entry.length > 0),
+  );
+}
+
+/**
+ * Determine whether an address is a pre-approved custodial wallet.
+ *
+ * Comparison is case-insensitive. Returns `false` for empty or non-string
+ * inputs.
+ */
+export function isCustodialWalletAddress(address: unknown): boolean {
+  if (typeof address !== 'string' || address.trim() === '') {
+    return false;
+  }
+  return getCustodialWalletAllowlist().has(address.trim().toLowerCase());
+}
+
+/**
+ * Determine whether an address requires a private-key/signature proof.
+ *
+ * Pre-approved custodial wallet addresses are exempt; all other addresses
+ * must supply a signature.
+ */
+export function requiresSignatureProof(address: unknown): boolean {
+  return !isCustodialWalletAddress(address);
+}
 
 /**
  * Default dispute window (in seconds) after a result is submitted during which
@@ -293,6 +340,11 @@ export interface CreateMatchInput {
   gameId: string;
   platform: string;
   username?: string;
+  /**
+   * Optional signature proving ownership of the player's wallet. Not required
+   * when the player's address is a pre-approved custodial wallet.
+   */
+  signature?: string;
 }
 
 export type CreateMatchSuccess = { ok: true; match: MatchRecord };
@@ -388,6 +440,85 @@ export type CancelMatchSuccess = { ok: true; match: MatchRecord };
 export type CancelMatchFailure = { ok: false; status: number; error: string; details?: string };
 export type CancelMatchResult = CancelMatchSuccess | CancelMatchFailure;
 
+export type AdjournMatchSuccess = { ok: true; match: MatchRecord };
+export type AdjournMatchFailure = { ok: false; status: number; error: string; details?: string };
+export type AdjournMatchResult = AdjournMatchSuccess | AdjournMatchFailure;
+
+export type ResumeMatchSuccess = { ok: true; match: MatchRecord };
+export type ResumeMatchFailure = { ok: false; status: number; error: string; details?: string };
+export type ResumeMatchResult = ResumeMatchSuccess | ResumeMatchFailure;
+
+/**
+ * Adjourn (postpone) an active match so it can be resumed later.
+ *
+ * Only matches that are currently active may be adjourned. The store is
+ * responsible for persisting the adjourned state and resumption metadata.
+ */
+export async function adjournMatch(
+  store: MatchStorePort,
+  matchId: string,
+  reason?: string,
+): Promise<AdjournMatchResult> {
+  try {
+    const match = await store.adjournMatch(matchId, reason);
+    if (!match) {
+      const message = 'match not found';
+      return { ok: false, status: errorToHttpStatus(new NotFoundError(message)), error: message };
+    }
+
+    logger.info(
+      { matchId: match.id, gameId: match.gameId, reason },
+      'Match adjourned',
+    );
+
+    return { ok: true, match };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Unknown error';
+    if (message.includes('not found')) {
+      return { ok: false, status: errorToHttpStatus(new NotFoundError(message)), error: message };
+    }
+    if (message.includes('already') || message.includes('cannot adjourn')) {
+      return { ok: false, status: errorToHttpStatus(new ConflictError(message)), error: message };
+    }
+    return { ok: false, status: errorToHttpStatus(error), error: message };
+  }
+}
+
+/**
+ * Resume a previously adjourned match.
+ *
+ * Only matches that are currently adjourned may be resumed. The store is
+ * responsible for clearing the adjourned state and recording resumption.
+ */
+export async function resumeMatch(
+  store: MatchStorePort,
+  matchId: string,
+): Promise<ResumeMatchResult> {
+  try {
+    const match = await store.resumeMatch(matchId);
+    if (!match) {
+      const message = 'match not found';
+      return { ok: false, status: errorToHttpStatus(new NotFoundError(message)), error: message };
+    }
+
+    logger.info(
+      { matchId: match.id, gameId: match.gameId },
+      'Match resumed',
+    );
+
+    return { ok: true, match };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Unknown error';
+    if (message.includes('not found')) {
+      return { ok: false, status: errorToHttpStatus(new NotFoundError(message)), error: message };
+    }
+    if (message.includes('already') || message.includes('cannot resume') || message.includes('not adjourned')) {
+      return { ok: false, status: errorToHttpStatus(new ConflictError(message)), error: message };
+    }
+    return { ok: false, status: errorToHttpStatus(error), error: message };
+  }
+}
+
 /**
  * Validate input fields for creating a match.
  *
@@ -426,6 +557,9 @@ export function validateCreateMatchInput(
   }
   if (player1 && player1.toUpperCase() === player2.toUpperCase()) {
     return 'player1 and player2 must be different addresses';
+  }
+  if (requiresSignatureProof(player1) && !input.signature) {
+    return 'signature is required for non-custodial wallets';
   }
   return null;
 }
@@ -516,6 +650,13 @@ export async function createMatchForPlayer(
 
   const { player2, stakeAmount, token, gameId, platform, username } = input;
 
+  if (isCustodialWalletAddress(player1)) {
+    logger.info(
+      { player1, matchGameId: gameId },
+      'Match creation for pre-approved custodial wallet; signature requirement relaxed',
+    );
+  }
+
   const gameResult = await getGameResultWithPlayerIdentities(platform, gameId, username);
   if (gameResult.error) {
     return {
@@ -596,12 +737,16 @@ export async function cancelMatch(
       return { ok: false, status: errorToHttpStatus(new NotFoundError(message)), error: message };
     }
 
-    logEvent('match.cancelled', {
-      matchId: match.id,
-      gameId: match.gameId,
-      reason,
-      category,
-    });
+    logger.info(
+      {
+        event: 'match.cancelled',
+        matchId: match.id,
+        gameId: match.gameId,
+        reason,
+        category,
+      },
+      'Match cancelled',
+    );
 
     return { ok: true, match };
   } catch (error) {

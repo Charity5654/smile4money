@@ -6,6 +6,7 @@
 
 import mongoose from 'mongoose';
 import type { DlqEntry, PersistentQueueStore } from './persistent-queue-store.js';
+import { profileMongoQueries } from '../services/mongo-query-profiler.js';
 
 interface DlqDocument extends mongoose.Document {
   id: string;
@@ -45,6 +46,8 @@ const dlqSchema = new mongoose.Schema<DlqDocument>(
   { collection: 'oracle_dlq' }
 );
 
+profileMongoQueries(dlqSchema, 'oracle_dlq');
+
 const DlqModel = mongoose.model<DlqDocument>('OracleDLQ', dlqSchema);
 
 export class MongoDBQueueStore implements PersistentQueueStore {
@@ -53,7 +56,7 @@ export class MongoDBQueueStore implements PersistentQueueStore {
   async initialize(): Promise<void> {
     if (mongoose.connection.readyState === 0) {
       const mongoUrl = process.env.MONGODB_URL || 'mongodb://localhost:27017/smile4money';
-      await mongoose.connect(mongoUrl);
+      await mongoose.connect(mongoUrl, { maxPoolSize: 20 });
     }
     this.connection = mongoose.connection;
   }

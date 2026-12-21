@@ -272,3 +272,59 @@ fn retry_requires_a_failed_payout() {
     let id = ready_to_finalize(&s, Winner::Player1);
     assert_eq!(s.client.try_retry_payout(&id), Err(Ok(Error::NoFailedPayout)));
 }
+
+// ── #2545 ──────────────────────────────────────────────────────────────────
+
+#[test]
+fn draw_payout_is_atomic_when_second_player_fails() {
+    let s = setup();
+    let id = ready_to_finalize(&s, Winner::Draw);
+    let escrow_before = balance(&s, &s.contract);
+    let (b1, b2) = (balance(&s, &s.p1), balance(&s, &s.p2));
+
+    // player2 can't receive the token right now (e.g. a frozen trustline).
+    sac(&s).set_authorized(&s.p2, &false);
+    s.client.finalize_result(&id, &s.p1);
+
+    // Neither player is paid: the whole payout rolled back.
+    assert_eq!(balance(&s, &s.p1), b1);
+    assert_eq!(balance(&s, &s.p2), b2);
+    assert_eq!(balance(&s, &s.contract), escrow_before);
+
+    // The match is in a consistent, recoverable state.
+    assert_eq!(s.client.get_match(&id).state, MatchState::PayoutFailed);
+    let rec = s.client.get_payout_record(&id).unwrap();
+    assert_eq!((rec.player1_paid, rec.player2_paid), (false, false));
+    assert_eq!((rec.player1_amount, rec.player2_amount), (STAKE, STAKE));
+
+    // Once the failure condition is resolved, a retry pays both players once.
+    sac(&s).set_authorized(&s.p2, &true);
+    assert!(s.client.retry_payout(&id));
+    assert_eq!(balance(&s, &s.p1), b1 + STAKE);
+    assert_eq!(balance(&s, &s.p2), b2 + STAKE);
+    assert_eq!(balance(&s, &s.contract), escrow_before - 2 * STAKE);
+    assert_eq!(s.client.get_match(&id).state, MatchState::Completed);
+    assert_eq!(s.client.get_payout_record(&id), None);
+}
+
+#[test]
+fn draw_payout_is_atomic_when_first_player_fails() {
+    let s = setup();
+    let id = ready_to_finalize(&s, Winner::Draw);
+    let escrow_before = balance(&s, &s.contract);
+    let (b1, b2) = (balance(&s, &s.p1), balance(&s, &s.p2));
+
+    sac(&s).set_authorized(&s.p1, &false);
+    s.client.finalize_result(&id, &s.p2);
+
+    assert_eq!(balance(&s, &s.p1), b1);
+    assert_eq!(balance(&s, &s.p2), b2);
+    assert_eq!(balance(&s, &s.contract), escrow_before);
+    assert_eq!(s.client.get_match(&id).state, MatchState::PayoutFailed);
+
+    sac(&s).set_authorized(&s.p1, &true);
+    assert!(s.client.retry_payout(&id));
+    assert_eq!(balance(&s, &s.p1), b1 + STAKE);
+    assert_eq!(balance(&s, &s.p2), b2 + STAKE);
+    assert_eq!(s.client.get_match(&id).state, MatchState::Completed);
+}

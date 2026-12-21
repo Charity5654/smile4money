@@ -100,6 +100,36 @@ fn test_create_match() {
 }
 
 #[test]
+fn test_match_store_rejects_concurrent_write_lock() {
+    let (env, contract_id, _oracle, player1, player2, token, _admin, _safe_address) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let id = client.create_match(
+        &player1,
+        &player2,
+        &100,
+        &Some(token),
+        &String::from_str(&env, "locktest"),
+        &Platform::Lichess,
+    );
+    let match_record = client.get_match(&id);
+
+    assert!(EscrowContract::store_match(&env, &match_record).is_ok());
+    assert!(
+        !env.storage()
+            .persistent()
+            .has(&DataKey::MatchLock(id))
+    );
+
+    env.storage()
+        .persistent()
+        .set(&DataKey::MatchLock(id), &true);
+    assert_eq!(
+        EscrowContract::store_match(&env, &match_record),
+        Err(Error::MatchLocked)
+    );
+}
+
+#[test]
 fn test_get_match_not_found() {
     let (env, contract_id, ..) = setup();
     let client = EscrowContractClient::new(&env, &contract_id);
@@ -2007,6 +2037,64 @@ fn test_submit_result_emits_event() {
     assert_eq!(ev_id, id);
     assert_eq!(ev_winner, Winner::Player1);
     assert_eq!(ev_payout, 200);
+}
+
+#[test]
+fn test_oracle_cancels_aborted_active_match_and_refunds_both_players() {
+    let (env, contract_id, oracle, player1, player2, token, _admin, _safe_address) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let token_client = TokenClient::new(&env, &token);
+    let game_id = String::from_str(&env, "aborted-game");
+    let id = client.create_match(
+        &player1,
+        &player2,
+        &100,
+        &Some(token),
+        &game_id,
+        &Platform::Lichess,
+    );
+    client.deposit(&id, &player1);
+    client.deposit(&id, &player2);
+
+    client.cancel_aborted_match(&id, &game_id, &oracle);
+
+    assert_eq!(token_client.balance(&player1), 1000);
+    assert_eq!(token_client.balance(&player2), 1000);
+    assert_eq!(client.get_escrow_balance(&id), 0);
+    assert_eq!(client.get_match(&id).state, MatchState::Cancelled);
+    // A retry after an uncertain transaction result is idempotent.
+    client.cancel_aborted_match(&id, &game_id, &oracle);
+}
+
+#[test]
+fn test_cancel_aborted_match_requires_oracle_and_matching_game_id() {
+    let (env, contract_id, oracle, player1, player2, token, _admin, _safe_address) = setup();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let game_id = String::from_str(&env, "aborted-game");
+    let id = client.create_match(
+        &player1,
+        &player2,
+        &100,
+        &Some(token),
+        &game_id,
+        &Platform::Lichess,
+    );
+    client.deposit(&id, &player1);
+    client.deposit(&id, &player2);
+
+    assert_eq!(
+        client.try_cancel_aborted_match(&id, &game_id, &Address::generate(&env)),
+        Err(Ok(Error::Unauthorized))
+    );
+    assert_eq!(
+        client.try_cancel_aborted_match(
+            &id,
+            &String::from_str(&env, "different-game"),
+            &oracle,
+        ),
+        Err(Ok(Error::GameIdMismatch))
+    );
+    assert_eq!(client.get_match(&id).state, MatchState::Active);
 }
 
 #[test]

@@ -2,7 +2,8 @@
 
 use smile4money_common::constants::MATCH_TTL_LEDGERS;
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, symbol_short, Address, Env, Symbol, Vec,
+    contract, contracterror, contractimpl, contracttype, symbol_short, Address, Env, Symbol, Val,
+    Vec,
 };
 
 #[contracterror]
@@ -15,6 +16,7 @@ pub enum Error {
     AlreadyRegistered = 5,
     Overflow = 6,
     InvalidRange = 7,
+    InvalidContract = 8,
 }
 
 #[contracttype]
@@ -137,6 +139,7 @@ impl ContractRegistry {
         }
         caller.require_auth();
 
+        Self::ensure_contract_healthy(&env, &contract_address)?;
         let key = DataKey::Registration(contract_id.clone());
         if env.storage().persistent().has(&key) {
             return Err(Error::AlreadyRegistered);
@@ -188,6 +191,7 @@ impl ContractRegistry {
         }
         caller.require_auth();
 
+        Self::ensure_contract_healthy(&env, &contract_address)?;
         let key = DataKey::Registration(contract_id.clone());
         let mut record: ContractRecord = env
             .storage()
@@ -298,6 +302,17 @@ impl ContractRegistry {
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    }
+
+    fn ensure_contract_healthy(env: &Env, contract_address: &Address) -> Result<(), Error> {
+        match env.try_invoke_contract::<Val, soroban_sdk::Error>(
+            contract_address,
+            &Symbol::new(env, "registration_count"),
+            Vec::new(env),
+        ) {
+            Ok(Ok(_)) | Err(Ok(_)) => Ok(()),
+            Ok(Err(_)) | Err(Err(_)) => Err(Error::InvalidContract),
+        }
     }
 
     pub fn submit_event(env: Env, caller: Address, event_name: Symbol) -> Result<(), Error> {

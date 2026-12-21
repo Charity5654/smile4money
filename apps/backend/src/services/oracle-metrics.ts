@@ -1,4 +1,4 @@
-import { logger } from '../utils/logger';
+import logger from '../logger.js';
 
 export type OracleOperationType =
   | 'submit_result'

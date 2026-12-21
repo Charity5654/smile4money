@@ -1257,6 +1257,7 @@ name = "smile4money-oracle"
 version = "0.1.0"
 dependencies = [
  "smile4money-common",
+ "smile4money-escrow",
  "soroban-sdk",
 ]
 

@@ -40,6 +40,40 @@
       }
     },
     "/api/matches": {
+      "get": {
+        "operationId": "listMatches",
+        "summary": "List the authenticated player's matches without detailed evidence and retry histories",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Match summaries",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Match"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
       "post": {
         "operationId": "createMatch",
         "summary": "Create a match for the authenticated player (player1)",
@@ -115,6 +149,78 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/matches/{matchId}": {
+      "get": {
+        "operationId": "getMatchDetails",
+        "summary": "Load detailed information for one of the authenticated player's matches",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "matchId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Detailed match",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Match"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid match ID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["error"],
+                  "properties": {
+                    "error": { "type": "string" }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Match not found or not accessible to the authenticated player",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["error"],
+                  "properties": {
+                    "error": { "type": "string" }
+                  }
                 }
               }
             }
@@ -1392,6 +1498,28 @@
           },
           "identityHash": {
             "type": "string"
+          },
+          "evidence": {
+            "type": "object",
+            "description": "Loaded only by the match detail endpoint"
+          },
+          "submission": {
+            "type": "object",
+            "description": "Loaded only by the match detail endpoint"
+          },
+          "resultSubmission": {
+            "type": "object",
+            "description": "Loaded only by the match detail endpoint"
+          },
+          "retryHistory": {
+            "type": "array",
+            "items": { "type": "object" },
+            "description": "Loaded only by the match detail endpoint"
+          },
+          "submissionAttempts": {
+            "type": "array",
+            "items": { "type": "object" },
+            "description": "Loaded only by the match detail endpoint"
           }
         }
       },

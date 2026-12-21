@@ -46,6 +46,10 @@ fn setup_with_max_events(env: &Env, max_events: u32) -> (Address, Address, Addre
     (admin, caller, contract_id)
 }
 
+fn valid_contract_address(env: &Env) -> Address {
+    env.register_contract(None, ContractRegistry)
+}
+
 // ============================================================================
 // INITIALIZE TESTS
 // ============================================================================
@@ -118,7 +122,7 @@ fn test_pause_blocks_mutations() {
         client.try_register_contract(
             &admin,
             &Symbol::new(&env, "blocked"),
-            &Address::generate(&env)
+            &valid_contract_address(&env)
         ),
         Err(Ok(Error::ContractPaused))
     ));
@@ -127,7 +131,7 @@ fn test_pause_blocks_mutations() {
         Err(Ok(Error::ContractPaused))
     ));
     assert!(matches!(
-        client.try_update_contract(&admin, &Symbol::new(&env, "any"), &Address::generate(&env)),
+        client.try_update_contract(&admin, &Symbol::new(&env, "any"), &valid_contract_address(&env)),
         Err(Ok(Error::ContractPaused))
     ));
     assert!(matches!(
@@ -162,7 +166,7 @@ fn test_unpause_resumes_mutations() {
 
     // Operations should now work
     let contract_symbol = Symbol::new(&env, "resumed");
-    let result = client.try_register_contract(&admin, &contract_symbol, &Address::generate(&env));
+    let result = client.try_register_contract(&admin, &contract_symbol, &valid_contract_address(&env));
     assert!(result.is_ok());
 }
 
@@ -193,8 +197,24 @@ fn test_register_contract_success() {
     let client = ContractRegistryClient::new(&env, &contract_id);
 
     let contract_symbol = Symbol::new(&env, "my_contract");
-    let result = client.try_register_contract(&admin, &contract_symbol, &Address::generate(&env));
+    let result = client.try_register_contract(&admin, &contract_symbol, &valid_contract_address(&env));
     assert!(result.is_ok());
+}
+
+#[test]
+fn test_register_contract_rejects_invalid_contract_address() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (admin, _, contract_id) = setup(&env);
+    let client = ContractRegistryClient::new(&env, &contract_id);
+
+    let result = client.try_register_contract(
+        &admin,
+        &Symbol::new(&env, "invalid"),
+        &Address::generate(&env),
+    );
+
+    assert!(matches!(result, Err(Ok(Error::InvalidContract))));
 }
 
 #[test]
@@ -208,7 +228,7 @@ fn test_register_contract_requires_admin_auth() {
         client.try_register_contract(
             &caller,
             &Symbol::new(&env, "demo"),
-            &Address::generate(&env)
+            &valid_contract_address(&env)
         ),
         Err(Ok(Error::Unauthorized))
     ));
@@ -222,11 +242,11 @@ fn test_register_contract_duplicate_fails() {
     let client = ContractRegistryClient::new(&env, &contract_id);
 
     let contract_symbol = Symbol::new(&env, "duplicate");
-    client.register_contract(&admin, &contract_symbol, &Address::generate(&env));
+    client.register_contract(&admin, &contract_symbol, &valid_contract_address(&env));
 
     // Attempting to register the same contract again should fail
     assert!(matches!(
-        client.try_register_contract(&admin, &contract_symbol, &Address::generate(&env)),
+        client.try_register_contract(&admin, &contract_symbol, &valid_contract_address(&env)),
         Err(Ok(Error::AlreadyRegistered))
     ));
 }
@@ -241,7 +261,7 @@ fn test_register_multiple_contracts() {
     // Register three contracts
     for i in 0..3 {
         let symbol = Symbol::new(&env, &format!("contract_{}", i));
-        let result = client.try_register_contract(&admin, &symbol, &Address::generate(&env));
+        let result = client.try_register_contract(&admin, &symbol, &valid_contract_address(&env));
         assert!(result.is_ok(), "Failed to register contract_{}", i);
     }
 
@@ -259,8 +279,8 @@ fn test_get_registration_returns_record_without_touching_other_entries() {
 
     let sym1 = Symbol::new(&env, "alpha");
     let sym2 = Symbol::new(&env, "beta");
-    client.register_contract(&admin, &sym1, &Address::generate(&env));
-    client.register_contract(&admin, &sym2, &Address::generate(&env));
+    client.register_contract(&admin, &sym1, &valid_contract_address(&env));
+    client.register_contract(&admin, &sym2, &valid_contract_address(&env));
 
     // Reads one per-contract persistent entry; unknown symbols simply miss.
     assert!(call_raw(
@@ -289,8 +309,8 @@ fn test_deregister_decrements_registration_count() {
 
     let sym1 = Symbol::new(&env, "one");
     let sym2 = Symbol::new(&env, "two");
-    client.register_contract(&admin, &sym1, &Address::generate(&env));
-    client.register_contract(&admin, &sym2, &Address::generate(&env));
+    client.register_contract(&admin, &sym1, &valid_contract_address(&env));
+    client.register_contract(&admin, &sym2, &valid_contract_address(&env));
 
     client.deregister_contract(&admin, &sym1);
 
@@ -326,7 +346,7 @@ fn test_register_contract_while_paused_fails() {
         client.try_register_contract(
             &admin,
             &Symbol::new(&env, "blocked"),
-            &Address::generate(&env)
+            &valid_contract_address(&env)
         ),
         Err(Ok(Error::ContractPaused))
     ));
@@ -344,11 +364,29 @@ fn test_update_contract_success() {
     let client = ContractRegistryClient::new(&env, &contract_id);
 
     let contract_symbol = Symbol::new(&env, "to_update");
-    client.register_contract(&admin, &contract_symbol, &Address::generate(&env));
+    client.register_contract(&admin, &contract_symbol, &valid_contract_address(&env));
 
     // Update should succeed
-    let result = client.try_update_contract(&admin, &contract_symbol, &Address::generate(&env));
+    let result = client.try_update_contract(&admin, &contract_symbol, &valid_contract_address(&env));
     assert!(result.is_ok());
+}
+
+#[test]
+fn test_update_contract_rejects_invalid_contract_address() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (admin, _, contract_id) = setup(&env);
+    let client = ContractRegistryClient::new(&env, &contract_id);
+    let contract_symbol = Symbol::new(&env, "invalid_update");
+    client.register_contract(&admin, &contract_symbol, &valid_contract_address(&env));
+
+    let result = client.try_update_contract(
+        &admin,
+        &contract_symbol,
+        &Address::generate(&env),
+    );
+
+    assert!(matches!(result, Err(Ok(Error::InvalidContract))));
 }
 
 #[test]
@@ -362,7 +400,7 @@ fn test_update_contract_requires_admin_auth() {
         client.try_update_contract(
             &caller,
             &Symbol::new(&env, "demo"),
-            &Address::generate(&env)
+            &valid_contract_address(&env)
         ),
         Err(Ok(Error::Unauthorized))
     ));
@@ -380,7 +418,7 @@ fn test_update_nonexistent_contract_fails() {
         client.try_update_contract(
             &admin,
             &Symbol::new(&env, "nonexistent"),
-            &Address::generate(&env)
+            &valid_contract_address(&env)
         ),
         Err(Ok(Error::ContractNotFound))
     ));
@@ -394,11 +432,11 @@ fn test_update_contract_while_paused_fails() {
     let client = ContractRegistryClient::new(&env, &contract_id);
 
     let symbol = Symbol::new(&env, "contract");
-    client.register_contract(&admin, &symbol, &Address::generate(&env));
+    client.register_contract(&admin, &symbol, &valid_contract_address(&env));
     client.pause(&admin);
 
     assert!(matches!(
-        client.try_update_contract(&admin, &symbol, &Address::generate(&env)),
+        client.try_update_contract(&admin, &symbol, &valid_contract_address(&env)),
         Err(Ok(Error::ContractPaused))
     ));
 }
@@ -415,7 +453,7 @@ fn test_deregister_contract_by_admin() {
     let client = ContractRegistryClient::new(&env, &contract_id);
 
     let contract_symbol = Symbol::new(&env, "to_remove");
-    client.register_contract(&admin, &contract_symbol, &Address::generate(&env));
+    client.register_contract(&admin, &contract_symbol, &valid_contract_address(&env));
     let result = client.try_deregister_contract(&admin, &contract_symbol);
     assert!(result.is_ok());
 }
@@ -428,7 +466,7 @@ fn test_deregister_contract_allows_admin_or_registrant() {
     let client = ContractRegistryClient::new(&env, &contract_id);
     let contract_symbol = Symbol::new(&env, "demo");
 
-    client.register_contract(&admin, &contract_symbol, &Address::generate(&env));
+    client.register_contract(&admin, &contract_symbol, &valid_contract_address(&env));
     client.deregister_contract(&admin, &contract_symbol);
 }
 
@@ -453,7 +491,7 @@ fn test_deregister_contract_while_paused_fails() {
     let client = ContractRegistryClient::new(&env, &contract_id);
 
     let symbol = Symbol::new(&env, "contract");
-    client.register_contract(&admin, &symbol, &Address::generate(&env));
+    client.register_contract(&admin, &symbol, &valid_contract_address(&env));
     client.pause(&admin);
 
     assert!(matches!(
@@ -470,7 +508,7 @@ fn test_deregister_by_unauthorized_user_fails() {
     let client = ContractRegistryClient::new(&env, &contract_id);
 
     let symbol = Symbol::new(&env, "contract");
-    client.register_contract(&admin, &symbol, &Address::generate(&env));
+    client.register_contract(&admin, &symbol, &valid_contract_address(&env));
 
     // Attempt to deregister as a different user (not admin, not registrant)
     assert!(matches!(
@@ -604,12 +642,12 @@ fn test_full_workflow_register_update_deregister() {
 
     // Register
     assert!(client
-        .try_register_contract(&admin, &symbol, &Address::generate(&env))
+        .try_register_contract(&admin, &symbol, &valid_contract_address(&env))
         .is_ok());
 
     // Update
     assert!(client
-        .try_update_contract(&admin, &symbol, &Address::generate(&env))
+        .try_update_contract(&admin, &symbol, &valid_contract_address(&env))
         .is_ok());
 
     // Deregister
@@ -617,7 +655,7 @@ fn test_full_workflow_register_update_deregister() {
 
     // Verify it's gone
     assert!(matches!(
-        client.try_update_contract(&admin, &symbol, &Address::generate(&env)),
+        client.try_update_contract(&admin, &symbol, &valid_contract_address(&env)),
         Err(Ok(Error::ContractNotFound))
     ));
 }
@@ -634,24 +672,24 @@ fn test_multiple_contracts_independent() {
     let sym3 = Symbol::new(&env, "contract_3");
 
     // Register all
-    client.register_contract(&admin, &sym1, &Address::generate(&env));
-    client.register_contract(&admin, &sym2, &Address::generate(&env));
-    client.register_contract(&admin, &sym3, &Address::generate(&env));
+    client.register_contract(&admin, &sym1, &valid_contract_address(&env));
+    client.register_contract(&admin, &sym2, &valid_contract_address(&env));
+    client.register_contract(&admin, &sym3, &valid_contract_address(&env));
 
     // Deregister only sym2
     assert!(client.try_deregister_contract(&admin, &sym2).is_ok());
 
     // sym1 and sym3 should still be queryable
     assert!(client
-        .try_update_contract(&admin, &sym1, &Address::generate(&env))
+        .try_update_contract(&admin, &sym1, &valid_contract_address(&env))
         .is_ok());
     assert!(client
-        .try_update_contract(&admin, &sym3, &Address::generate(&env))
+        .try_update_contract(&admin, &sym3, &valid_contract_address(&env))
         .is_ok());
 
     // sym2 should not be found
     assert!(matches!(
-        client.try_update_contract(&admin, &sym2, &Address::generate(&env)),
+        client.try_update_contract(&admin, &sym2, &valid_contract_address(&env)),
         Err(Ok(Error::ContractNotFound))
     ));
 }
@@ -666,7 +704,7 @@ fn test_pause_unpause_cycle() {
     let symbol = Symbol::new(&env, "cycle_test");
 
     // Register before pause
-    client.register_contract(&admin, &symbol, &Address::generate(&env));
+    client.register_contract(&admin, &symbol, &valid_contract_address(&env));
 
     // Pause and verify blocked
     client.pause(&admin);
@@ -674,7 +712,7 @@ fn test_pause_unpause_cycle() {
         client.try_register_contract(
             &admin,
             &Symbol::new(&env, "blocked"),
-            &Address::generate(&env)
+            &valid_contract_address(&env)
         ),
         Err(Ok(Error::ContractPaused))
     ));
@@ -683,7 +721,7 @@ fn test_pause_unpause_cycle() {
     client.unpause(&admin);
     let symbol2 = Symbol::new(&env, "after_unpause");
     assert!(client
-        .try_register_contract(&admin, &symbol2, &Address::generate(&env))
+        .try_register_contract(&admin, &symbol2, &valid_contract_address(&env))
         .is_ok());
 }
 
@@ -763,7 +801,7 @@ fn enumeration_is_sorted_bounded_and_tracks_membership() {
     assert!(client.list_names(&0, &2).is_empty());
     assert_eq!(client.try_list_names(&0, &0), Err(Ok(Error::InvalidRange)));
     for name in ["charlie", "alpha", "bravo"] {
-        client.register_contract(&admin, &Symbol::new(&env, name), &Address::generate(&env));
+        client.register_contract(&admin, &Symbol::new(&env, name), &valid_contract_address(&env));
     }
     let first = client.list_names(&0, &2);
     assert_eq!(
@@ -781,14 +819,14 @@ fn enumeration_is_sorted_bounded_and_tracks_membership() {
     client.register_contract(
         &admin,
         &Symbol::new(&env, "bravo"),
-        &Address::generate(&env),
+        &valid_contract_address(&env),
     );
     assert_eq!(client.list_names(&0, &2), first);
     for i in 0..MAX_PAGE_SIZE {
         client.register_contract(
             &admin,
             &Symbol::new(&env, &format!("name_{:02}", i)),
-            &Address::generate(&env),
+            &valid_contract_address(&env),
         );
     }
     assert_eq!(client.list_names(&0, &u32::MAX).len(), MAX_PAGE_SIZE);

@@ -103,7 +103,7 @@ describe('checkGameEligibility', () => {
 });
 
 describe('lichessMetadata', () => {
-  it('reads variant, speed, status and clock from a game export', () => {
+  it('reads variant, speed, status, clock and increment from a game export', () => {
     expect(
       lichessMetadata({
         id: 'abcd1234',
@@ -112,7 +112,7 @@ describe('lichessMetadata', () => {
         speed: 'rapid',
         clock: { initial: 600, increment: 5, totalTime: 800 },
       }),
-    ).toEqual({ status: 'resign', variant: 'standard', speed: 'rapid', initialSeconds: 600 });
+    ).toEqual({ status: 'resign', variant: 'standard', speed: 'rapid', initialSeconds: 600, incrementSeconds: 5 });
   });
 
   it('marks correspondence and unlimited games as having no clock', () => {
@@ -147,9 +147,15 @@ describe('lichessMetadata', () => {
 });
 
 describe('chessDotComMetadata', () => {
-  it('reads a live game', () => {
+  it('reads a live game with time bank increment', () => {
     expect(
       chessDotComMetadata({ rules: 'chess', time_class: 'blitz', time_control: '180+2' }),
+    ).toEqual({ variant: 'standard', speed: 'blitz', initialSeconds: 180, incrementSeconds: 2 });
+  });
+
+  it('reads a live game without increment', () => {
+    expect(
+      chessDotComMetadata({ rules: 'chess', time_class: 'blitz', time_control: '180' }),
     ).toEqual({ variant: 'standard', speed: 'blitz', initialSeconds: 180 });
   });
 

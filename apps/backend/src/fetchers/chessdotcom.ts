@@ -240,5 +240,18 @@ export async function fetchChessDotComResult(
     }
   }
 
+  // (#2520) Make the archive bound visible: a game older than the window is
+  // indistinguishable from a missing game, so tell operators which one it was.
+  const oldest = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - (months - 1), 1));
+  logger.warn(
+    {
+      username,
+      game_id: gameId,
+      months_searched: months,
+      oldest_month: `${oldest.getUTCFullYear()}-${String(oldest.getUTCMonth() + 1).padStart(2, '0')}`,
+      setting: 'CHESSDOTCOM_ARCHIVE_MONTHS',
+    },
+    'chessdotcom_archive_window_exhausted',
+  );
   throw new GameNotFoundError(gameId);
 }

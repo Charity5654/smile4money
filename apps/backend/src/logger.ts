@@ -56,6 +56,8 @@ const ENUM_FIELDS: Record<string, readonly string[]> = {
   operation: ['submit_result', 'has_result', 'fetch_result'],
   config_field: ['endpoint', 'credential'],
   alert: ['degraded', 'ok'],
+  contract_state: ['Active', 'Paused'],
+  previous_state: ['Active', 'Paused', 'unknown'],
   auth_failure_reason: [
     'missing_header',
     'invalid_payload',
@@ -70,6 +72,8 @@ const STRING_FIELD_PATTERNS: Record<string, RegExp> = {
   span_id: /^[a-f0-9]{16}$/,
   parent_span_id: /^[a-f0-9]{16}$/,
   request_id: /^[a-f0-9]{16}$/,
+  mongo_collection: /^[A-Za-z0-9_.-]{1,120}$/,
+  mongo_operation: /^[A-Za-z][A-Za-z0-9]{0,63}$/,
   // Stellar account address (ed25519 public key, StrKey base32 encoding).
   user_id: /^G[A-Z2-7]{55}$/,
 };

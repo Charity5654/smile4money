@@ -291,7 +291,7 @@ impl LeaderboardContract {
             .ok_or(Error::NotInitialized)
     }
 
-    /// Return a page of the leaderboard, ranked by wins then earnings.
+    /// Return a page of the leaderboard, ranked by win rate, wins, then earnings.
     ///
     /// Paging is `offset`-based. `limit` is capped at [`MAX_PAGE_SIZE`], so a
     /// caller asking for more gets one full page rather than a response too
@@ -299,10 +299,12 @@ impl LeaderboardContract {
     ///
     /// ## Ranking and its limits
     ///
-    /// Rows are ordered by **wins** descending, then `earnings` descending,
-    /// then address ascending as a tie-break. The final tie-break matters: two
-    /// players with identical records must come back in a stable order, or
-    /// paging would show duplicates on one page and skip rows on the next.
+    /// Rows are ordered by **win rate** descending, then wins, `earnings`
+    /// descending, then address ascending as a tie-break. Win rates are
+    /// compared with integer cross multiplication, avoiding rounding
+    /// differences. The final tie-break matters: two players with identical
+    /// records must come back in a stable order, or paging would show
+    /// duplicates on one page and skip rows on the next.
     ///
     /// The earnings tie-break is only meaningful **within a single token** —
     /// a raw stroop count of USDC and one of XLM are not comparable numbers.
@@ -356,8 +358,8 @@ impl LeaderboardContract {
             idx += 1;
         }
 
-        // Insertion sort, descending by (wins, earnings) with an ascending
-        // address tie-break.
+        // Insertion sort, descending by (win rate, wins, earnings), then
+        // ascending address.
         //
         // Why not sort in Rust and worry about cost? Because `Vec::sort` is
         // unavailable in `no_std` for Soroban's ordered collections, and
@@ -455,12 +457,19 @@ impl LeaderboardContract {
 
     /// Whether `a` should sort after `b` — i.e. `a` ranks lower.
     ///
-    /// Ordering is wins descending, then earnings descending, then address
-    /// ascending. The address tie-break is not cosmetic: without it, two
-    /// players with identical records have no defined relative order, and
-    /// `get_leaderboard` paging would show the same row twice across page
+    /// Ordering is win rate descending, then wins and earnings descending,
+    /// then address ascending. The address tie-break is not cosmetic: without
+    /// it, two players with identical records have no defined relative order,
+    /// and `get_leaderboard` paging would show the same row twice across page
     /// boundaries and silently skip another.
     fn ranks_after(a: &(Address, PlayerStats), b: &(Address, PlayerStats)) -> bool {
+        let a_games = u64::from(a.1.wins) + u64::from(a.1.losses) + u64::from(a.1.draws);
+        let b_games = u64::from(b.1.wins) + u64::from(b.1.losses) + u64::from(b.1.draws);
+        let a_rate = u64::from(a.1.wins) * b_games;
+        let b_rate = u64::from(b.1.wins) * a_games;
+        if a_rate != b_rate {
+            return a_rate < b_rate;
+        }
         if a.1.wins != b.1.wins {
             return a.1.wins < b.1.wins;
         }
