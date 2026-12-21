@@ -6,6 +6,7 @@ export const LOG_EVENTS = new Set([
   "archival_failed",
   "archival_started",
   "auth_failure",
+  "auth_failure_rate_exceeded",
   "auth_success",
   "backup_completed",
   "backup_failed",

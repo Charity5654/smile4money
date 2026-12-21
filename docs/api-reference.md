@@ -1687,6 +1687,12 @@ Set `LOG_LEVEL` to `info`, `warning` (or `warn`), `error`, or `critical` to
 filter records. Configure log-aggregator alerts on `severity=critical` for
 immediate operator attention and `severity=error` for application failures.
 
+Failed authentication requests emit an `auth_failure` warning with a fixed
+reason code and HTTP status; credentials and client IPs are not logged. Five
+failures from the same client within five minutes emit
+`auth_failure_rate_exceeded` once for that window. Configure a log-aggregator
+alert for that event to monitor repeated authentication failures.
+
 ### Example
 
 ```bash
