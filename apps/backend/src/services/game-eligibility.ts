@@ -63,6 +63,8 @@ export interface GameMetadata {
   speed?: string;
   /** Initial clock in seconds; `null` when the game has no clock. */
   initialSeconds?: number | null;
+  /** Time bank increment in seconds (e.g., 2 for "180+2"); undefined when not applicable. */
+  incrementSeconds?: number;
 }
 
 export interface EligibilityResult {
@@ -116,9 +118,12 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 
 /**
  * Metadata from a Lichess game export (`/game/export/{id}` or
- * `/api/game/{id}` JSON): `variant`, `speed`, `status`, `clock.initial`.
+ * `/api/game/{id}` JSON): `variant`, `speed`, `status`, `clock.initial` and `clock.increment`.
  * Lichess calls a custom starting position `fromPosition`, which is not
  * standard chess.
+ *
+ * Tracks the time bank increment separately to enable the oracle to report
+ * the full time control extension for verification and audit purposes.
  */
 export function lichessMetadata(raw: unknown): GameMetadata {
   if (!isRecord(raw)) return {};
@@ -128,6 +133,9 @@ export function lichessMetadata(raw: unknown): GameMetadata {
   if (typeof raw.speed === 'string') meta.speed = raw.speed;
   if (isRecord(raw.clock) && typeof raw.clock.initial === 'number') {
     meta.initialSeconds = raw.clock.initial;
+    if (typeof raw.clock.increment === 'number') {
+      meta.incrementSeconds = raw.clock.increment;
+    }
   } else if (meta.speed === 'correspondence' || meta.speed === 'unlimited') {
     meta.initialSeconds = null;
   }
@@ -138,6 +146,10 @@ export function lichessMetadata(raw: unknown): GameMetadata {
  * Metadata from a Chess.com archive game: `rules` (`chess`, `chess960`, …),
  * `time_class` (`bullet`, `blitz`, `rapid`, `daily`) and `time_control`
  * (`"180+2"`, or `"1/86400"` for daily games).
+ *
+ * Tracks both the initial time control and any time bank increment (e.g., per-move
+ * bonus). The increment is extracted separately to enable the oracle to report
+ * the full time control extension for verification and audit purposes.
  */
 export function chessDotComMetadata(raw: unknown): GameMetadata {
   if (!isRecord(raw)) return {};
@@ -147,9 +159,16 @@ export function chessDotComMetadata(raw: unknown): GameMetadata {
   }
   if (typeof raw.time_class === 'string') meta.speed = raw.time_class;
   if (typeof raw.time_control === 'string') {
-    const match = /^(\d+)(?:\+\d+)?$/.exec(raw.time_control);
+    const match = /^(\d+)(?:\+(\d+))?$/.exec(raw.time_control);
     // Daily games are "moves/seconds" and have no game clock.
-    meta.initialSeconds = match ? Number(match[1]) : null;
+    if (match) {
+      meta.initialSeconds = Number(match[1]);
+      if (match[2]) {
+        meta.incrementSeconds = Number(match[2]);
+      }
+    } else {
+      meta.initialSeconds = null;
+    }
   }
   return meta;
 }
