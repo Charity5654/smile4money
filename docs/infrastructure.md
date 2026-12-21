@@ -10,14 +10,19 @@
 
 This document defines the infrastructure scope for smile4money: a trustless chess wagering platform built on Stellar Soroban smart contracts. Infrastructure here covers everything outside the smart contract logic itself — CI/CD pipelines, deployment tooling, environment management, secrets handling, security scanning, and observability.
 
-The scope is intentionally narrow for v1. The platform has no traditional backend servers or databases; the on-chain contracts and the off-chain Oracle service are the only runtime components. Infrastructure work therefore focuses on:
+The infrastructure scope includes the backend Oracle service and its SQLite data, the frontend
+delivery path, on-chain contract deployments, and the CI/CD and access controls needed to operate
+them. Infrastructure work therefore focuses on:
 
 - Reliable, repeatable contract builds and deployments
 - Automated quality gates on every code change
 - Safe management of deployer keys and API credentials
 - Visibility into deployed contract state and Oracle health
+- Recovery of runtime services and protected data after an infrastructure failure
 
-Out of scope for this document: frontend hosting, Oracle service runtime infrastructure (covered in `docs/oracle.md`), and smart contract logic.
+Detailed day-to-day operation of the Oracle service and smart contract logic remain out of scope.
+Full-service recovery coordination, including the frontend and Oracle runtime, is in
+[disaster-recovery.md](disaster-recovery.md).
 
 ---
 
@@ -25,12 +30,12 @@ Out of scope for this document: frontend hosting, Oracle service runtime infrast
 
 Environments are defined in `environments.toml`. Four environments are recognized:
 
-| Environment  | Purpose                                     | RPC URL                               |
-| ------------ | ------------------------------------------- | ------------------------------------- |
-| `standalone` | Local development, no external dependencies | `http://localhost:8000/soroban/rpc`   |
-| `testnet`    | Integration testing, shared Stellar testnet | `https://soroban-testnet.stellar.org` |
-| `futurenet`  | Preview of upcoming Stellar features        | `https://rpc-futurenet.stellar.org`   |
-| `mainnet`    | Production                                  | `https://soroban-mainnet.stellar.org` |
+| Environment | Purpose | RPC URL |
+|-------------|---------|---------|
+| `standalone` | Local development, no external dependencies | `http://localhost:8000/soroban/rpc` |
+| `testnet` | Integration testing, shared Stellar testnet | `https://soroban-testnet.stellar.org` |
+| `futurenet` | Preview of upcoming Stellar features | `https://rpc-futurenet.stellar.org` |
+| `mainnet` | Production | `https://soroban-mainnet.stellar.org` |
 
 ### Environment promotion path
 
@@ -72,12 +77,12 @@ VITE_STELLAR_RPC_URL=<rpc endpoint>
 
 ### Jobs
 
-| Job      | Command                                                    | Failure policy |
-| -------- | ---------------------------------------------------------- | -------------- |
-| `test`   | `cargo test --lib` + `cargo test --doc`                    | Blocks merge   |
-| `clippy` | `cargo clippy --all-targets --all-features -- -D warnings` | Blocks merge   |
-| `fmt`    | `cargo fmt -- --check`                                     | Blocks merge   |
-| `build`  | `cargo build --release --target wasm32-unknown-unknown`    | Blocks merge   |
+| Job | Command | Failure policy |
+|-----|---------|----------------|
+| `test` | `cargo test --lib` + `cargo test --doc` | Blocks merge |
+| `clippy` | `cargo clippy --all-targets --all-features -- -D warnings` | Blocks merge |
+| `fmt` | `cargo fmt -- --check` | Blocks merge |
+| `build` | `cargo build --release --target wasm32-unknown-unknown` | Blocks merge |
 
 All jobs run in parallel. Cargo dependencies are cached keyed on `Cargo.lock` to keep run times short.
 
@@ -87,22 +92,6 @@ All jobs run in parallel. Cargo dependencies are cached keyed on `Cargo.lock` to
 - Clippy warnings are treated as errors (`-D warnings`). No `#[allow(...)]` suppressions without a comment explaining why.
 - Formatting is enforced by `rustfmt`. Run `cargo fmt` locally before pushing.
 - The WASM build job confirms the contracts compile for the target architecture, not just the host.
-
-### Backend container image
-
-**File:** `.github/workflows/backend-container.yml`
-**Registry:** GitHub Container Registry (GHCR)
-
-The workflow builds the backend image from `apps/backend/Dockerfile` on pull requests
-without publishing. Pushes to `master`, version tags (`v*`), and manual runs publish it to
-`ghcr.io/<owner>/smile4money/backend`. It uses the repository's `GITHUB_TOKEN` with
-`packages: write`; no registry password secret is required.
-
-Published tags include the branch name (and `latest` on the default branch), the full commit
-SHA (`sha-<commit>`), and any pushed version tag. Use the SHA tag to identify the source
-revision; pin the image digest when deployments require strict immutability. For example:
-`ghcr.io/qingqosh/smile4money/backend:sha-<commit>`. The first published package may be
-private; change its visibility in the GitHub package settings if it must be public.
 
 ---
 
@@ -115,7 +104,6 @@ private; change its visibility in the GitHub package settings if it must be publ
 **GitHub environment:** `testnet` (requires `DEPLOYER_SECRET_KEY` secret)
 
 The workflow:
-
 1. Builds WASM artifacts.
 2. Installs Stellar CLI v22.0.1 (pinned).
 3. Imports the deployer identity from `DEPLOYER_SECRET_KEY`.
@@ -123,7 +111,6 @@ The workflow:
 5. Uploads the resulting `.env` (containing contract IDs) as a workflow artifact.
 
 The deploy script (`scripts/deploy_testnet.sh`) does the following in order:
-
 1. Verifies `stellar` CLI is available and the `deployer` identity exists.
 2. Funds the deployer via Friendbot (no-op if already funded).
 3. Builds both contracts.
@@ -160,6 +147,7 @@ Before any mainnet deployment:
 - **Live restore:** restoring the queue database while the worker runs is in [live-restore.md](live-restore.md).
 - **Status page:** the public `GET /status` endpoint, its components and the incident update procedure are in [status-page.md](status-page.md).
 - **API contract:** the OpenAPI contract, versioning and deprecation rules, and the CI breaking-change check are in [api-compatibility.md](api-compatibility.md).
+- **Disaster recovery:** recovery objectives, full-service recovery steps, prerequisites and the quarterly/annual exercise schedule are in [disaster-recovery.md](disaster-recovery.md).
 
 ## 5. Security Scanning
 
@@ -181,11 +169,11 @@ Before any mainnet deployment:
 
 All secrets are managed through GitHub Actions Secrets. No secret values are ever committed to the repository.
 
-| Secret                | Scope                    | Used by                                  |
-| --------------------- | ------------------------ | ---------------------------------------- |
-| `DEPLOYER_SECRET_KEY` | `testnet` environment    | `deploy.yml` — imports deployer identity |
-| `LICHESS_API_TOKEN`   | Runtime (Oracle service) | Oracle service `.env`                    |
-| `CHESSDOTCOM_API_KEY` | Runtime (Oracle service) | Oracle service `.env`                    |
+| Secret | Scope | Used by |
+|--------|-------|---------|
+| `DEPLOYER_SECRET_KEY` | `testnet` environment | `deploy.yml` — imports deployer identity |
+| `LICHESS_API_TOKEN` | Runtime (Oracle service) | Oracle service `.env` |
+| `CHESSDOTCOM_API_KEY` | Runtime (Oracle service) | Oracle service `.env` |
 
 ### Rules
 
@@ -198,12 +186,12 @@ All secrets are managed through GitHub Actions Secrets. No secret values are eve
 
 ## 7. Toolchain and Dependency Pinning
 
-| Tool          | Pinned version           | Location                                  |
-| ------------- | ------------------------ | ----------------------------------------- |
-| Rust          | 1.81.0                   | `rust-toolchain.toml`, all workflow files |
-| WASM target   | `wasm32-unknown-unknown` | `rust-toolchain.toml`                     |
-| Stellar CLI   | v22.0.1                  | `deploy.yml` install step                 |
-| `cargo-audit` | 0.21.0                   | `audit.yml` install step                  |
+| Tool | Pinned version | Location |
+|------|---------------|----------|
+| Rust | 1.81.0 | `rust-toolchain.toml`, all workflow files |
+| WASM target | `wasm32-unknown-unknown` | `rust-toolchain.toml` |
+| Stellar CLI | v22.0.1 | `deploy.yml` install step |
+| `cargo-audit` | 0.21.0 | `audit.yml` install step |
 
 ### Standards
 
@@ -259,7 +247,23 @@ Progress is tracked per interval (entries processed in each interval). Stall det
 
 - An alert is sent to the on-call channel.
 - The stall is logged with the interval details for later diagnosis.
-Monitoring and alerting are partially in place. The backend now runs a periodic SQLite integrity check, tracks its schema version through the migration framework, and has a documented disaster-recovery runbook with a quarterly recovery drill. Contract event indexing, Oracle uptime monitoring and post-deploy smoke tests remain outstanding and must be addressed before mainnet launch.
+Monitoring and alerting are partially in place. The repository has SQLite integrity-check and
+schema-migration helpers, plus a documented disaster-recovery plan. Production backup scheduling,
+off-host copies and recovery drills are not evidenced as operational; close the prerequisites in
+[disaster-recovery.md](disaster-recovery.md#7-prerequisites-and-known-gaps) before claiming the
+RPO or RTO is met. Contract event indexing, Oracle uptime monitoring and post-deploy smoke tests
+remain outstanding and must be addressed before mainnet launch.
+
+### Escrow pause alert
+
+When an escrow contract is configured, the backend checks its read-only
+`is_paused` state every 15 seconds. A transition into `Paused` emits the
+error-level structured log event `contract_paused_alert`, including the prior
+and current state, so the existing log alerting pipeline can notify the team.
+The alert is emitted once per pause transition; unpausing logs
+`contract_unpaused`. If the service starts while the contract is already
+paused, it alerts on that first observation. RPC read failures are logged and
+retried without changing the last known state.
 
 ### Database integrity checks (#2202)
 
@@ -276,7 +280,7 @@ Monitoring and alerting are partially in place. The backend now runs a periodic 
 
 ### Disaster recovery (#2205)
 
-- Recovery procedures are documented in the runbook (see [live-restore.md](live-restore.md) and [storage-capacity.md](storage-capacity.md) for related restore and capacity guidance).
+- Database and full-service recovery procedures are documented in [disaster-recovery.md](disaster-recovery.md), with related guidance in [live-restore.md](live-restore.md) and [storage-capacity.md](storage-capacity.md).
 - **Recovery time objective (RTO):** 30 minutes.
 - Recovery is tested quarterly via a documented drill; drill outcomes and any runbook corrections are recorded.
 
@@ -285,6 +289,34 @@ Monitoring and alerting are partially in place. The backend now runs a periodic 
 - **Contract event indexing:** Set up a Stellar Horizon or custom event listener to index `match.created`, `match.completed`, `match.cancelled`, and `oracle.result` events. These events are already emitted by the contracts.
 - **Oracle health check:** The Oracle service should expose a `/health` endpoint. A simple uptime monitor (e.g., GitHub Actions scheduled ping, or an external service) should alert if the Oracle goes down.
 - **Deployment verification:** After each deploy, run a smoke test that calls `get_match` on a known match ID (or creates a test match) to confirm the deployed contract is responsive.
+
+---
+
+## 8.1 API DDoS Protection
+
+The backend is not an edge DDoS mitigation service. Every internet-facing
+deployment must place Cloudflare or AWS Shield/AWS WAF in front of the origin
+and must configure:
+
+- DDoS protection and an origin allowlist or Cloudflare Tunnel.
+- A web application firewall that blocks malformed requests and known bad
+  bot patterns.
+- Managed rate rules at the edge for `POST /api/*` and especially
+  `/api/validate-game`.
+- TLS, DNS, and origin certificates managed outside the application host.
+- `TRUST_PROXY` set only to the actual proxy hop configuration. Do not set
+  `TRUST_PROXY=true` when the origin is reachable directly.
+
+As a defense in depth, the backend also applies a configurable global
+per-client rate limit and limits JSON request bodies. Configure it with
+`API_RATE_LIMIT_CAPACITY`, `API_RATE_LIMIT_PERIOD_MS`,
+`API_RATE_LIMIT_REFILL`, and `API_JSON_BODY_LIMIT`. These application limits
+do not prevent volumetric network attacks; they only reduce excess traffic
+that reaches application processes.
+
+After deployment, verify protection by reviewing Cloudflare or AWS WAF metrics
+and confirming that the origin rejects direct access when the edge proxy
+requires an allowlist.
 
 ---
 
@@ -320,27 +352,28 @@ For standalone (local) development, start a local Stellar node and set `STELLAR_
 
 These items are not yet implemented and represent the next infrastructure work to be done:
 
-| Priority | Task                     | Notes                                                                            |
-| -------- | ------------------------ | -------------------------------------------------------------------------------- |
-| High     | Mainnet deploy workflow  | `workflow_dispatch` only, separate environment, required reviewers               |
-| High     | Deployment smoke test    | Post-deploy script that invokes a read-only contract function to verify liveness |
-| Medium   | Contract event indexer   | Index on-chain events for frontend and monitoring use                            |
-| Medium   | Oracle health monitoring | Uptime check with alerting                                                       |
-| Medium   | `audit.toml` baseline    | Document any intentional advisory ignores                                        |
-| Low      | Futurenet workflow       | Optional; only needed when testing against upcoming protocol changes             |
+| Priority | Task | Notes |
+|----------|------|-------|
+| High | Mainnet deploy workflow | `workflow_dispatch` only, separate environment, required reviewers |
+| High | Deployment smoke test | Post-deploy script that invokes a read-only contract function to verify liveness |
+| Medium | Contract event indexer | Index on-chain events for frontend and monitoring use |
+| Medium | Oracle health monitoring | Uptime check with alerting |
+| Medium | `audit.toml` baseline | Document any intentional advisory ignores |
+| Medium | Recovery drill schedule | Execute and record the quarterly recovery drill; close backup and full-host recovery gaps |
+| Low | Futurenet workflow | Optional; only needed when testing against upcoming protocol changes |
 
 ---
 
 ## 11. File Reference
 
-| Path                           | Purpose                              |
-| ------------------------------ | ------------------------------------ |
-| `.github/workflows/ci.yml`     | CI — test, clippy, fmt, build        |
-| `.github/workflows/deploy.yml` | Automated testnet deployment         |
-| `.github/workflows/audit.yml`  | Weekly + PR security audit           |
-| `scripts/deploy_testnet.sh`    | Testnet build + deploy + init script |
-| `scripts/build.sh`             | Local build script                   |
-| `scripts/test.sh`              | Local test script                    |
-| `environments.toml`            | Network RPC URLs and passphrases     |
-| `.env.example`                 | Template for environment variables   |
-| `rust-toolchain.toml`          | Pinned Rust toolchain                |
+| Path | Purpose |
+|------|---------|
+| `.github/workflows/ci.yml` | CI — test, clippy, fmt, build |
+| `.github/workflows/deploy.yml` | Automated testnet deployment |
+| `.github/workflows/audit.yml` | Weekly + PR security audit |
+| `scripts/deploy_testnet.sh` | Testnet build + deploy + init script |
+| `scripts/build.sh` | Local build script |
+| `scripts/test.sh` | Local test script |
+| `environments.toml` | Network RPC URLs and passphrases |
+| `.env.example` | Template for environment variables |
+| `rust-toolchain.toml` | Pinned Rust toolchain |

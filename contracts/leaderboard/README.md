@@ -108,8 +108,8 @@ Returns a page of the leaderboard. `limit` is capped at `MAX_PAGE_SIZE` (50), so
 a caller asking for more gets one full page rather than a response too large to
 return in a single transaction.
 
-**Ordering:** wins descending, then `earnings` descending, then address
-ascending.
+**Ordering:** win rate descending, then wins, `earnings` descending, then
+address ascending. Win rates are compared without floating-point rounding.
 
 The address tie-break is **not cosmetic**. Without it two players with
 identical records have no defined relative order, and paging would show the

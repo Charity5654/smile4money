@@ -1,145 +1,184 @@
-import { Router } from "express";
-import { matchStore } from "../store/index.js";
-import { authenticate } from "../middleware/auth.js";
-import { fetchLichessResult, GameNotFoundError } from "../fetchers/lichess.js";
-import { fetchChessDotComResult } from "../fetchers/chessdotcom.js";
-import { createIdentityMap } from "../services/player-identity.js";
+import { Router, type Request, type Response } from 'express';
+import type { FilterQuery } from 'mongoose';
 
-const router = Router();
-const store = matchStore;
+import { requireAuth, type AuthenticatedRequest } from '../middleware/auth';
+import { Match, type MatchRecord } from '../models/Match';
+import {
+  createMatchesAtomically,
+  findExistingGameIds,
+  validateBatch,
+  type BatchFailure,
+} from '../services/batch';
+import {
+  buildMatchFilter,
+  parseFormat,
+  parseLimit,
+  serializeMatch,
+  toCSV,
+  toJSON,
+  type ExportFormat,
+} from '../services/export';
+import { validateMatchInput } from '../services/validation';
 
-router.use(authenticate);
+export const matchesRouter = Router();
 
-async function validateGameExists(
-  platform: string,
-  gameId: string,
-  username?: string,
-): Promise<{ valid: boolean; error?: string }> {
+function playerAddress(req: Request): string {
+  return (req as AuthenticatedRequest).playerAddress ?? '';
+}
+
+function failure(res: Response, error: unknown): void {
+  const message = error instanceof Error ? error.message : 'Unable to export matches';
+  res.status(400).json({ error: message });
+}
+
+function filterFor(req: Request): FilterQuery<MatchRecord> {
+  return buildMatchFilter(playerAddress(req), req.query) as FilterQuery<MatchRecord>;
+}
+
+function limitFor(req: Request): number | undefined {
+  return parseLimit(req.query.limit ?? req.query.maxResults);
+}
+
+async function findMatches(req: Request): Promise<MatchRecord[]> {
+  let query = Match.find(filterFor(req)).sort({ createdAt: -1, _id: 1 });
+  const limit = limitFor(req);
+  if (limit !== undefined) query = query.limit(limit);
+  return (await query.lean().exec()) as MatchRecord[];
+}
+
+async function exportMatches(req: Request, res: Response): Promise<void> {
   try {
-    if (platform === "lichess") {
-      await fetchLichessResult(gameId);
-      return { valid: true };
-    } else if (platform === "chessdotcom") {
-      if (!username || username.length === 0) {
-        return {
-          valid: false,
-          error: "username is required for chessdotcom game validation",
-        };
+    const requested = req.params.format ?? req.query.format ?? req.query.type;
+    let format: ExportFormat = 'json';
+
+    if (requested !== undefined) {
+      const parsed = parseFormat(requested);
+      if (!parsed) {
+        res.status(400).json({ error: 'Unsupported format. Use csv or json.' });
+        return;
       }
       format = parsed;
     } else if ((req.get('accept') ?? '').includes('text/csv')) {
       format = 'csv';
     }
-    return { valid: false, error: "invalid platform" };
-  } catch (error) {
-    if (error instanceof GameNotFoundError) {
-      return { valid: false, error: error.message };
+
+    const matches = await findMatches(req);
+    res.setHeader('Content-Disposition', `attachment; filename="matches.${format}"`);
+    res.setHeader('X-Total-Count', String(matches.length));
+
+    if (format === 'csv') {
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.status(200).send(toCSV(matches));
+      return;
     }
-    const message = error instanceof Error ? error.message : "Unknown error";
-    return { valid: false, error: `Game validation failed: ${message}` };
+
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.status(200).send(toJSON(matches));
+  } catch (error) {
+    failure(res, error);
   }
 }
 
 async function listMatches(req: Request, res: Response): Promise<void> {
   try {
-    if (platform === "lichess") {
-      const result = await fetchLichessResult(gameId);
-      return {
-        whitePlayer: result.whitePlayer,
-        blackPlayer: result.blackPlayer,
-      };
-    } else if (platform === "chessdotcom") {
-      if (!username || username.length === 0) {
-        return { error: "username is required for chessdotcom" };
-      }
-      const result = await fetchChessDotComResult(username, gameId);
-      return {
-        whitePlayer: result.whitePlayer,
-        blackPlayer: result.blackPlayer,
-      };
-    }
-    return { error: "invalid platform" };
+    const matches = await findMatches(req);
+    res.status(200).json(matches.map(serializeMatch));
   } catch (error) {
-    const message = error instanceof Error ? error.message : "Unknown error";
-    return { error: message };
+    failure(res, error);
   }
 }
 
-router.post("/", async (req, res) => {
-  const payload = req.body;
-
-  if (!payload || typeof payload !== "object") {
-    return res.status(400).json({ error: "Request body must be JSON" });
-  }
-
-  const { player2, stakeAmount, token, gameId, platform, username } = payload;
-
-  if (!player2 || typeof player2 !== "string") {
-    return res.status(400).json({ error: "player2 is required" });
-  }
-  if (typeof stakeAmount !== "number" || !Number.isFinite(stakeAmount)) {
-    return res.status(400).json({ error: "stakeAmount must be a number" });
-  }
-  if (stakeAmount <= 0 || stakeAmount > Number.MAX_SAFE_INTEGER) {
-    return res
-      .status(400)
-      .json({ error: "stakeAmount must be a valid, positive amount" });
-  }
-  if (!token || typeof token !== "string") {
-    return res.status(400).json({ error: "token is required" });
-  }
-  if (!gameId || typeof gameId !== "string" || gameId.length === 0) {
-    return res.status(400).json({ error: "gameId is required" });
-  }
-  if (gameId.length >= 512) {
-    return res.status(400).json({ error: "gameId is too long" });
-  }
-  if (!platform || (platform !== "lichess" && platform !== "chessdotcom")) {
-    return res
-      .status(400)
-      .json({ error: "platform must be lichess or chessdotcom" });
-  }
-
-  const player1 = req.address;
-  if (!player1) {
-    return res.status(401).json({ error: "unauthorized" });
-  }
-
-  if (player1 === player2) {
-    return res
-      .status(400)
-      .json({ error: "player1 and player2 must be different addresses" });
-  }
-
-  // First, verify the game exists and get player identities from the API
-  const gameResult = await getGameResultWithPlayerIdentities(
-    platform,
-    gameId,
-    typeof username === "string" ? username : undefined,
-  );
-  if (gameResult.error) {
-    return res.status(400).json({
-      error: "Invalid game",
-      details: gameResult.error,
-    });
-  }
-
+async function createMatch(req: Request, res: Response): Promise<void> {
   try {
-    const match = await store.createMatch({
-      player1,
+    if (!req.is('application/json')) {
+      res.status(400).json({ error: 'Content-Type must be application/json' });
+      return;
+    }
+
+    const address = playerAddress(req);
+    const result = validateMatchInput(req.body, address);
+    if (!result.ok) {
+      res.status(400).json({ error: result.errors[0].message, errors: result.errors });
+      return;
+    }
+    const { player2, stakeAmount, token, gameId, platform, handicapType, handicapValue, handicapSide, handicapDescription } = result.value;
+
+    if (await Match.exists({ gameId })) {
+      res.status(409).json({ error: 'A match with this gameId already exists' });
+      return;
+    }
+
+    const matchId = (await Match.countDocuments({})) + 1;
+    const matchData: Record<string, unknown> = {
+      matchId,
+      player1: address,
       player2,
       stakeAmount,
       token,
       gameId,
       platform,
       state: 'Pending',
-    });
+    };
 
+    if (handicapType) {
+      matchData.handicapType = handicapType;
+      if (handicapValue !== undefined) matchData.handicapValue = handicapValue;
+      if (handicapSide) matchData.handicapSide = handicapSide;
+      if (handicapDescription) matchData.handicapDescription = handicapDescription;
+    }
+
+    const created = await Match.create(matchData);
     res.status(201).json(serializeMatch(created));
   } catch (error) {
-    const message = error instanceof Error ? error.message : "Unknown error";
-    if (message.includes("duplicate")) {
-      return res.status(409).json({ error: "duplicate gameId" });
+    failure(res, error);
+  }
+}
+
+function rejectBatch(res: Response, failures: BatchFailure[]): void {
+  const duplicatesOnly = failures.every(
+    (item) => item.code === 'duplicate_in_batch' || item.code === 'duplicate_existing',
+  );
+  const details = failures.map((item) => ({
+    ...item,
+    error: item.message,
+    matchIndex: item.index,
+  }));
+  res.status(duplicatesOnly ? 409 : 400).json({
+    error: `Batch rejected: ${failures.length} match(es) failed validation`,
+    created: 0,
+    failed: failures.length,
+    failedCount: failures.length,
+    failedIndices: failures.map((item) => item.index),
+    failures: details,
+    errors: details,
+    details,
+    results: details,
+    matches: [],
+    length: 0,
+  });
+}
+
+async function createBatchMatches(req: Request, res: Response): Promise<void> {
+  try {
+    if (!req.is('application/json')) {
+      res.status(400).json({ error: 'Content-Type must be application/json' });
+      return;
+    }
+
+    const address = playerAddress(req);
+    const body = req.body as { matches?: unknown } | unknown[] | null | undefined;
+    const batchBody = Array.isArray(body) ? body : body?.matches;
+    const initial = validateBatch(batchBody, address);
+    if (!initial.ok && initial.failures.some((item) => item.code === 'invalid_batch')) {
+      rejectBatch(res, initial.failures);
+      return;
+    }
+
+    const existing = await findExistingGameIds(initial.inputs.map((input) => input.gameId));
+    const validation = validateBatch(batchBody, address, existing);
+    if (!validation.ok) {
+      rejectBatch(res, validation.failures);
+      return;
     }
 
     const created = await createMatchesAtomically(validation.inputs, address);
@@ -173,6 +212,15 @@ matchesRouter.get('/export', exportMatches);
 matchesRouter.get('/export.:format', exportMatches);
 matchesRouter.get('/export/:format', exportMatches);
 matchesRouter.get('/history/export', exportMatches);
+
+// #2533: paginated match history (limit/offset, default 50). Registered ahead
+// of the unpaginated `listMatches` route below, which it supersedes.
+import { eloCheck, listMatchesPage, listPlayerMatchesPage } from './match-pagination';
+matchesRouter.get('/', listMatchesPage);
+matchesRouter.get('/player/:playerId', listPlayerMatchesPage);
+// #2530: Elo validation / optional gap filtering for a prospective pairing.
+matchesRouter.get('/elo-check', eloCheck);
+
 matchesRouter.get('/history/export.:format', exportMatches);
 matchesRouter.get('/history', exportMatches);
 matchesRouter.get('/history.:format', exportMatches);

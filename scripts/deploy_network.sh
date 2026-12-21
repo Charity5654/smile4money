@@ -84,6 +84,7 @@ set_env_value() {
 }
 set_env_value CONTRACT_ESCROW "$CONTRACT_ESCROW"
 set_env_value CONTRACT_ORACLE "$CONTRACT_ORACLE"
+set_env_value NETWORK "$NETWORK"
 set_env_value STELLAR_NETWORK "$NETWORK"
 set_env_value STELLAR_RPC_URL "$RPC_URL"
 set_env_value VITE_STELLAR_NETWORK "$NETWORK"
