@@ -266,6 +266,31 @@ Lets a frontend grey out a currency selector without attempting a doomed
 
 ---
 
+### `set_token_min_stake` / `get_token_min_stake`
+
+A per-token minimum stake, in that token's smallest unit (#2519). The global
+`set_stake_limits` range is in raw units and defaults to a minimum of one unit,
+so it can't express "1 XLM" (7 decimals) and "0.01 USDC" at once.
+`create_match` rejects a stake below the global minimum **or** the token's
+floor with `StakeTooLow`. Requires `TokenManagement` (primary or secondary
+admin). Emits `("admin", "tok_min")`.
+
+```rust
+pub fn set_token_min_stake(env: Env, caller: Address, token: Address, min: i128) -> Result<(), Error>
+pub fn get_token_min_stake(env: Env, token: Address) -> Option<i128>
+```
+
+`min = 0` removes the floor. Existing matches keep the stake they were created
+with.
+
+| Error | Condition |
+|-------|-----------|
+| `Unauthorized` | Caller lacks `TokenManagement` |
+| `TokenNotAllowlisted` | The token is not allowlisted |
+| `InvalidStakeLimits` | `min` is negative or above `MAX_STAKE` |
+
+---
+
 ### `pause`
 
 Pauses the contract. Blocks `create_match`, `deposit`, and `submit_result`. Only the admin can call this.
@@ -497,6 +522,14 @@ client.submit_result(
     &oracle_address,
 );
 ```
+
+**Challenging a result.** A reported result waits out a dispute window before
+`finalize_result` pays it. During that window either player (or the arbiter or
+admin) can call `contest_result`, which holds the payout until the arbiter or
+admin calls `resolve_dispute`. The window applies to every result (#2514): the
+draw window for a draw, the dispute window otherwise. After it closes,
+`contest_result` fails with `DisputeWindowExpired`, so a losing player can't
+hold a payout by contesting late.
 
 ---
 

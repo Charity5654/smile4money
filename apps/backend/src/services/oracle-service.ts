@@ -9,7 +9,7 @@
 import { fetchLichessResult, GameNotFoundError } from '../fetchers/lichess.js';
 import { fetchChessDotComResult } from '../fetchers/chessdotcom.js';
 import { AmbiguousEvidenceError } from '../fetchers/result.js';
-import { verifyPlayerIdentities, verifyIdentityHash } from './player-identity.js';
+import { orientResultToMatch, verifyPlayerIdentities, verifyIdentityHash } from './player-identity.js';
 import type { PlayerIdentityMap } from './player-identity.js';
 import type { MatchStorePort } from '../store/match-store.js';
 import type { Decision, EvidenceStore } from '../store/evidence-store.js';
@@ -30,9 +30,12 @@ export interface SubmitResultSuccess {
   verified: true;
   matchId: number;
   gameId: string;
+  /** The winner from the match's point of view (player 1 / player 2). */
   result: string | null;
   provider: 'lichess' | 'chessdotcom';
   decisionId?: number;
+  /** Which colour player 1 played; the provider reports results by colour. */
+  player1Color: 'white' | 'black';
   whitePlayer: string;
   blackPlayer: string;
   status: string;
@@ -588,8 +591,10 @@ async function verifyGameResultCore(
     decisionId,
     matchId: match.matchId,
     gameId: apiResult.gameId,
-    result: apiResult.result,
+    // #2517: the provider reports white/black; settle by player 1/player 2.
+    result: orientResultToMatch(apiResult.result, verification.colorsSwapped === true),
     provider,
+    player1Color: verification.colorsSwapped ? 'black' : 'white',
     whitePlayer: apiResult.whitePlayer,
     blackPlayer: apiResult.blackPlayer,
     status: apiResult.status,

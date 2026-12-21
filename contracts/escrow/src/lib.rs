@@ -61,7 +61,11 @@
 
 mod constants;
 mod errors;
+mod token_stake_floor;
 mod types;
+
+#[cfg(test)]
+mod tests_dispute_deposit_stake;
 
 pub use constants::*;
 
@@ -980,6 +984,12 @@ impl EscrowContract {
             .has(&DataKey::TokenAllowlisted(token.clone()))
         {
             return Err(Error::TokenNotAllowlisted);
+        }
+
+        // #2519: the global minimum is in raw units and defaults to one unit,
+        // so each token can also carry its own floor (e.g. 1 XLM, 0.01 USDC).
+        if stake_amount < Self::token_stake_floor(&env, &token) {
+            return Err(Error::StakeTooLow);
         }
 
         // #2072: record the token's precision; the stake is in its units.
@@ -2691,12 +2701,18 @@ impl EscrowContract {
         if m.state != MatchState::PendingResult {
             return Err(Error::InvalidState);
         }
-        // #2076: a draw can only be contested inside its challenge window.
-        if m.pending_winner == OptionalWinner::Some(Winner::Draw) {
-            let prl = m.pending_result_ledger.ok_or(Error::InvalidState)?;
-            if env.ledger().sequence() > prl + Self::get_draw_dispute_window_ledgers(env.clone()) {
-                return Err(Error::DisputeWindowExpired);
-            }
+        // #2076 / #2514: every result can only be contested inside its
+        // challenge window (the draw window for a draw, the dispute window
+        // otherwise). Without this, a losing player could contest a winner
+        // result after the window had closed but before anyone called
+        // `finalize_result`, and hold the payout indefinitely.
+        let pending = match m.pending_winner.clone() {
+            OptionalWinner::Some(w) => w,
+            OptionalWinner::None => return Err(Error::InvalidState),
+        };
+        let prl = m.pending_result_ledger.ok_or(Error::InvalidState)?;
+        if env.ledger().sequence() > prl + Self::window_for(&env, &pending) {
+            return Err(Error::DisputeWindowExpired);
         }
 
         m.state = MatchState::Contested;
