@@ -17,6 +17,7 @@ import { initializeValidateGameCache } from './services/validate-game-service.js
 import { createShutdownHandler } from './shutdown.js';
 import { resolveNetworkConfig } from './config/network.js';
 import { startMatchStateSync } from './services/match-state-sync.js';
+import { createContractPauseReader, startContractPauseMonitor } from './services/contract-pause-monitor.js';
 import { startWebhookRetryWorker } from './services/webhooks.js';
 import {
   initializeCredentialStore,
@@ -82,6 +83,18 @@ async function main() {
       { network: network.network, rpc_url_overridden: network.rpcUrlOverridden },
       'stellar_network_resolved',
     );
+    let stopContractPauseMonitor: (() => Promise<void>) | undefined;
+    if (network.contracts.escrow) {
+      const pauseReader = createContractPauseReader({
+        rpcUrl: network.rpcUrl,
+        contractId: network.contracts.escrow,
+        networkPassphrase: network.networkPassphrase,
+      });
+      stopContractPauseMonitor = startContractPauseMonitor(pauseReader);
+      logger.info({}, 'contract_pause_monitor_enabled');
+    } else {
+      logger.info({}, 'contract_pause_monitor_disabled_missing_escrow');
+    }
 
     // #2112 — initialize the credential store (and apply its migrations)
     // before any store or the HTTP listener starts, so credential rotation
@@ -225,6 +238,7 @@ async function main() {
         await Promise.all([
           stopWebhookRetryWorker(),
           stopMatchStateSync?.(),
+          stopContractPauseMonitor?.(),
         ]);
       },
       closeQueue,

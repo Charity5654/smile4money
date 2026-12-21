@@ -254,6 +254,17 @@ off-host copies and recovery drills are not evidenced as operational; close the 
 RPO or RTO is met. Contract event indexing, Oracle uptime monitoring and post-deploy smoke tests
 remain outstanding and must be addressed before mainnet launch.
 
+### Escrow pause alert
+
+When an escrow contract is configured, the backend checks its read-only
+`is_paused` state every 15 seconds. A transition into `Paused` emits the
+error-level structured log event `contract_paused_alert`, including the prior
+and current state, so the existing log alerting pipeline can notify the team.
+The alert is emitted once per pause transition; unpausing logs
+`contract_unpaused`. If the service starts while the contract is already
+paused, it alerts on that first observation. RPC read failures are logged and
+retried without changing the last known state.
+
 ### Database integrity checks (#2202)
 
 - A scheduled job runs `PRAGMA integrity_check` against the SQLite database on a fixed interval.
