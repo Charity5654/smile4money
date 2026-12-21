@@ -18,6 +18,15 @@ import { SqliteConnectionPool } from './sqlite-connection-pool.js';
 import { getCurrentSchemaVersion, applySqliteMigrations } from './sqlite-migrations.js';
 import { SQLITE_SCHEMA_MIGRATIONS } from './sqlite-schema-migrations.js';
 
+export interface AdminAuditEntry {
+  auditIndex: number;
+  action: string;
+  caller: string;
+  ledger: number;
+  timestamp: number;
+  params: string;
+}
+
 // #2115 — Dispute window enforcement.
 // The dispute window duration is configurable via DISPUTE_WINDOW_MS.
 // Defaults to 24 hours when unset or invalid.
@@ -215,6 +224,93 @@ export class SqliteMatchStore implements MatchStorePort {
 
   async getSchemaVersion(): Promise<number> {
     return this.withConnection((db) => getCurrentSchemaVersion(db));
+  }
+
+  async nextAdminAuditIndex(): Promise<number> {
+    return this.withConnection(
+      (db) =>
+        new Promise((resolve, reject) => {
+          db.get(
+            'SELECT COALESCE(MAX(auditIndex), -1) + 1 AS nextIndex FROM admin_action_audit',
+            (error, row: { nextIndex: number } | undefined) =>
+              error ? reject(error) : resolve(row?.nextIndex ?? 0),
+          );
+        }),
+    );
+  }
+
+  async appendAdminAuditEntries(entries: readonly AdminAuditEntry[]): Promise<void> {
+    if (entries.length === 0) return;
+    for (const entry of entries) {
+      if (
+        !Number.isSafeInteger(entry.auditIndex) ||
+        entry.auditIndex < 0 ||
+        !entry.action ||
+        !entry.caller ||
+        !Number.isSafeInteger(entry.ledger) ||
+        entry.ledger < 0 ||
+        !Number.isSafeInteger(entry.timestamp) ||
+        entry.timestamp < 0
+      ) {
+        throw new Error('Invalid admin audit entry');
+      }
+    }
+
+    await this.withConnection(async (db) => {
+      await runAsync(db, 'BEGIN IMMEDIATE');
+      try {
+        for (const entry of entries) {
+          await runWithParams(
+            db,
+            `INSERT OR IGNORE INTO admin_action_audit
+              (auditIndex, action, caller, ledger, timestamp, params)
+             VALUES (?, ?, ?, ?, ?, ?)`,
+            [
+              entry.auditIndex,
+              entry.action,
+              entry.caller,
+              entry.ledger,
+              entry.timestamp,
+              entry.params,
+            ],
+          );
+        }
+        await runAsync(db, 'COMMIT');
+      } catch (error) {
+        await runAsync(db, 'ROLLBACK').catch(() => undefined);
+        throw error;
+      }
+    });
+  }
+
+  async getAdminAuditEntries(
+    start = 0,
+    limit = 100,
+  ): Promise<AdminAuditEntry[]> {
+    if (
+      !Number.isSafeInteger(start) ||
+      start < 0 ||
+      !Number.isSafeInteger(limit) ||
+      limit < 1 ||
+      limit > 1000
+    ) {
+      throw new Error('Invalid admin audit page');
+    }
+    return this.withConnection(
+      (db) =>
+        new Promise((resolve, reject) => {
+          db.all(
+            `SELECT auditIndex, action, caller, ledger, timestamp, params
+             FROM admin_action_audit
+             WHERE auditIndex >= ?
+             ORDER BY auditIndex ASC
+             LIMIT ?`,
+            [start, limit],
+            (error, rows: AdminAuditEntry[]) =>
+              error ? reject(error) : resolve(rows ?? []),
+          );
+        }),
+    );
   }
 
   async createMatch(payload: CreateMatchPayload): Promise<MatchRecord> {

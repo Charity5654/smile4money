@@ -53,7 +53,7 @@ export class MongoDBQueueStore implements PersistentQueueStore {
   async initialize(): Promise<void> {
     if (mongoose.connection.readyState === 0) {
       const mongoUrl = process.env.MONGODB_URL || 'mongodb://localhost:27017/smile4money';
-      await mongoose.connect(mongoUrl);
+      await mongoose.connect(mongoUrl, { maxPoolSize: 20 });
     }
     this.connection = mongoose.connection;
   }

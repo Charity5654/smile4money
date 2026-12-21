@@ -12,7 +12,13 @@ import {
   oracleNetworkPassphrase,
 } from "../src/services/oracle-contract.js";
 const contractId = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
-const submission = { matchId: 42, gameId: "game_42", result: "Draw" as const };
+const submission = {
+  matchId: 42,
+  gameId: "game_42",
+  result: "Draw" as const,
+  nonce: "42",
+  timestamp: 2_000,
+};
 afterEach(() => {
   vi.restoreAllMocks();
 });
@@ -37,17 +43,17 @@ it("prepares and signs submit_result with the supplied current signer and waits 
   ).submit(submission, signer);
   const tx = server.prepareTransaction.mock.calls[0][0];
   expect(tx.source).toBe(signer.publicKey());
-  const invoke = tx.operations[0].func.invokeContract();
-  expect(invoke.functionName().toString()).toBe("submit_result");
-  const args = invoke.args().map(scValToNative);
-  expect(args.slice(0, 3)).toEqual([42n, "game_42", ["Draw"]]);
-  expect(typeof args[3]).toBe("bigint");
-  expect(typeof args[4]).toBe("bigint");
-  expect(signer.verify(tx.hash(), tx.signatures[0].signature())).toBe(true);
+  const invoke = tx.operations[0].func.invokeContract;
+  expect(invoke.functionName.toString()).toBe("submit_result");
+  const args = invoke.args.map(scValToNative);
+  expect(args[0].toString()).toBe(signer.publicKey());
+  expect(args.slice(1, 4)).toEqual([42n, "game_42", ["Draw"]]);
+  expect(args.slice(4)).toEqual([42n, 2n]);
+  expect(signer.verify(tx.hash(), tx.signatures[0].signature)).toBe(true);
   expect(wait).toHaveBeenCalledOnce();
 });
 
-it("uses a fresh nonce for each submission", async () => {
+it("passes distinct replay-protection nonces through to the contract", async () => {
   const signer = Keypair.random();
   const server = {
     getAccount: vi.fn(async () => new Account(signer.publicKey(), "1")),
@@ -62,9 +68,11 @@ it("uses a fresh nonce for each submission", async () => {
     async () => {},
   );
   await transport.submit(submission, signer);
-  await transport.submit(submission, signer);
+  await transport.submit({ ...submission, nonce: "43" }, signer);
   const nonces = server.prepareTransaction.mock.calls.map(([tx]) =>
-    scValToNative(tx.operations[0].func.invokeContract().args()[3]),
+    scValToNative(
+      tx.operations[0].func.invokeContract.args[4],
+    ),
   );
   expect(nonces[0]).not.toBe(nonces[1]);
 });
@@ -74,6 +82,7 @@ it.each([
   ["ReplayDetected", "replay"],
   ["InvalidTimestamp", "timestamp"],
   ["MatchAlreadyCompleted", "already completed"],
+  ["OracleAlreadyVoted", "already voted"],
 ])(
   "surfaces contract error %s as a distinct non-retryable error",
   async (code, message) => {
@@ -82,9 +91,12 @@ it.each([
       getAccount: vi.fn(async () => new Account(signer.publicKey(), "1")),
       prepareTransaction: vi.fn(async (tx) => tx),
       sendTransaction: vi.fn(async () => ({
-        status: "ERROR",
+        status: "PENDING",
         hash: "hash",
-        errorResult: { result: () => ({ switch: () => ({ name: code }) }) },
+      })),
+      getTransaction: vi.fn(async () => ({
+        status: "FAILED",
+        resultMetaXdr: xdr.ScVal.scvVec([xdr.ScVal.scvString(code)]),
       })),
     };
     const error = await new OracleContractTransport(
@@ -164,7 +176,7 @@ it.each([true, false])(
     const operation = tx.operations[0];
     if (operation.type !== "invokeHostFunction")
       throw new Error("Expected contract invocation");
-    expect(operation.func.invokeContract().functionName().toString()).toBe(
+    expect(operation.func.invokeContract.functionName.toString()).toBe(
       "has_result",
     );
   },

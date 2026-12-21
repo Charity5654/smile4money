@@ -410,6 +410,14 @@ export interface ChainMatch {
   state: string[];
 }
 
+export interface ChainAdminAuditEntry {
+  action: string;
+  caller: string;
+  ledger: number;
+  timestamp: number;
+  params: string;
+}
+
 export interface SettlementClient {
   getMatch(matchId: number): Promise<ChainMatch>;
   prepare(
@@ -480,6 +488,72 @@ export class SorobanSettlementClient implements SettlementClient {
       throw new Error("Unable to read escrow match");
     }
     return scValToNative(simulation.result.retval) as ChainMatch;
+  }
+
+  async getAdminAudit(
+    start: number,
+    limit: number,
+  ): Promise<ChainAdminAuditEntry[]> {
+    if (
+      !Number.isSafeInteger(start) ||
+      start < 0 ||
+      !Number.isSafeInteger(limit) ||
+      limit < 1 ||
+      limit > 50
+    ) {
+      throw new Error("Invalid admin audit page");
+    }
+
+    const tx = await this.build(
+      this.contract.call(
+        "get_admin_audit",
+        nativeToScVal(start, { type: "u32" }),
+        nativeToScVal(limit, { type: "u32" }),
+      ),
+    );
+    const simulation = await this.server.simulateTransaction(tx);
+    if (!rpc.Api.isSimulationSuccess(simulation) || !simulation.result) {
+      throw new Error("Unable to read escrow admin audit");
+    }
+    const values: unknown = scValToNative(simulation.result.retval);
+    if (!Array.isArray(values)) {
+      throw new Error("Escrow admin audit returned an invalid value");
+    }
+
+    return values.map((value): ChainAdminAuditEntry => {
+      if (!value || typeof value !== "object") {
+        throw new Error("Escrow admin audit contains an invalid entry");
+      }
+      const entry = value as Record<string, unknown>;
+      const action = entry.action;
+      const callerValue = entry.caller;
+      const caller =
+        callerValue instanceof Address ? callerValue.toString() : callerValue;
+      const ledger = Number(entry.ledger);
+      const timestamp = Number(entry.timestamp);
+      if (
+        typeof action !== "string" ||
+        typeof caller !== "string" ||
+        !Number.isSafeInteger(ledger) ||
+        ledger < 0 ||
+        !Number.isSafeInteger(timestamp) ||
+        timestamp < 0 ||
+        !Array.isArray(entry.params)
+      ) {
+        throw new Error("Escrow admin audit contains an invalid entry");
+      }
+      const params = JSON.stringify(entry.params, (_key, item: unknown) =>
+        typeof item === "bigint"
+          ? item.toString()
+          : item instanceof Address
+            ? item.toString()
+            : item,
+      );
+      if (params === undefined) {
+        throw new Error("Escrow admin audit parameters could not be serialized");
+      }
+      return { action, caller, ledger, timestamp, params };
+    });
   }
 
   async prepare(submission: OracleSubmission) {

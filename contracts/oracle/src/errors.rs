@@ -29,6 +29,12 @@ pub use smile4money_common::SharedError;
 /// | 25   | ReplayDetected     |         | Result nonce has already been used (replay attack)       |
 /// | 26   | InvalidTimestamp   |         | Result timestamp outside match-creation..ledger window   |
 /// | 27   | MatchAlreadyCompleted |      | Match is Completed; result is final and cannot change    |
+/// | 28   | NoPendingAdmin         |         | No admin transfer is awaiting acceptance                 |
+/// | 29   | InvalidProof           |         | Provider proof did not match the submitted result         |
+/// | 30   | ProofKeyNotSet         |         | No provider verification key is configured                |
+/// | 31   | InvalidOraclePool      |         | Oracle pool is empty, oversized, or contains duplicates    |
+/// | 32   | InvalidQuorum          |         | Quorum is outside 1..=pool size                            |
+/// | 33   | OracleAlreadyVoted     |         | Oracle already voted for this match                        |
 ///
 /// > **Note**: Error codes for shared variants were unified with the escrow contract.
 /// > Previously `Unauthorized` was 1, `AlreadyInitialized` was 4, `InvalidGameId` was 5,
@@ -85,6 +91,25 @@ pub enum Error {
     /// [E027] The match has already transitioned to `Completed`. Its result is final
     /// and cannot be overwritten by a new submission.
     MatchAlreadyCompleted = 27,
+
+    /// [E028] No admin transfer proposal is outstanding.
+    NoPendingAdmin = 28,
+
+    /// [E029] The provider proof does not match the result.
+    InvalidProof = 29,
+
+    /// [E030] A provider verification key has not been configured.
+    ProofKeyNotSet = 30,
+
+    /// [E031] The oracle pool is invalid.
+    InvalidOraclePool = 31,
+
+    /// [E032] The quorum must be between one and the pool size, inclusive.
+    InvalidQuorum = 32,
+
+    /// [E033] This oracle has already voted for the match.
+    OracleAlreadyVoted = 33,
+
 }
 
 /// Convert a [`SharedError`] into an oracle [`Error`].

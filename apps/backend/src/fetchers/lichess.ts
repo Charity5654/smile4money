@@ -123,7 +123,7 @@ export async function fetchLichessResult(gameId: string): Promise<NormalizedGame
     }
 
     // Shared status handling so Lichess and Chess.com fail identically.
-    checkHttpStatus(response.status, 'Lichess');
+    checkHttpStatus('Lichess', response.status);
 
     const data = response.data as {
       id: string;
